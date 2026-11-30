@@ -1,0 +1,27 @@
+services:
+  audio-audit:
+    build:
+      context: .
+      secrets:
+        - github_token
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ${MUSIC_HOST_DIR:-./music}:/music
+      - watcher-data:/data
+    environment:
+      POLL_SECONDS: "21600"
+      MUSIC_LAYOUT: "{artist}/{album}/{song}"
+
+volumes:
+  watcher-data:
+
+secrets:
+  github_token:
+    environment: AUDIO_AUDIT_GITHUB_TOKEN

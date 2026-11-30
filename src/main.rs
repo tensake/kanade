@@ -1,0 +1,83 @@
+#![forbid(unsafe_code)]
+#![recursion_limit = "256"]
+
+mod catalog;
+mod settings;
+mod store;
+mod web;
+mod worker;
+
+use std::{env, fs::OpenOptions, path::PathBuf, sync::Arc};
+
+use anyhow::{Context, Result};
+use tokio::{net::TcpListener, sync::Notify};
+use web::App;
+
+fn setting(key: &str, default: &str) -> String {
+    env::var(key).unwrap_or_else(|_| default.into())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let data = PathBuf::from(setting("DATA_DIR", "/data"));
+    std::fs::create_dir_all(&data).context("Create data directory")?;
+    let worker_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data.join("worker.lock"))
+        .context("Open worker lock")?;
+    fs2::FileExt::try_lock_exclusive(&worker_lock)
+        .context("Another Audio Audit process is already using this data directory")?;
+
+    let interval = setting("POLL_SECONDS", "21600")
+        .parse::<i64>()
+        .context("POLL_SECONDS must be an integer")?
+        .max(60);
+    let store = store::Store::open(&data).await?;
+    let library = worker::Library::new(
+        PathBuf::from(setting("MUSIC_DIR", "/music")),
+        store.download_settings().await?,
+    )?;
+    let wake = Arc::new(Notify::new());
+    let app = App {
+        store: store.clone(),
+        wake: wake.clone(),
+    };
+    let listener = TcpListener::bind(setting("LISTEN_ADDR", "0.0.0.0:8080")).await?;
+    let mut worker = tokio::spawn(worker::run(
+        store,
+        wake,
+        catalog::Catalog::new()?,
+        library,
+        interval,
+    ));
+    let server = axum::serve(listener, web::router(app)).with_graceful_shutdown(shutdown());
+    let result = tokio::select! {
+        result = server => result.context("Run the web server"),
+        result = &mut worker => {
+            result.context("Scan worker exited")?;
+            anyhow::bail!("Scan worker stopped unexpectedly");
+        }
+    };
+    worker.abort();
+    let _ = worker.await;
+    drop(worker_lock);
+    result
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut signals) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = signals.recv() => {},
+                _ = tokio::signal::ctrl_c() => {},
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

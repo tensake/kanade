@@ -1,0 +1,341 @@
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Context, Result, bail};
+use lofty::{
+    config::{ParseOptions, WriteOptions},
+    file::TaggedFileExt,
+    probe::Probe,
+    tag::{Accessor, ItemKey, Tag, TagExt, TagType},
+};
+use tokio::{process::Command, time::timeout};
+use walkdir::WalkDir;
+
+use crate::{
+    catalog::{Album, Credit, Track},
+    settings::{AudioFormat, DownloadSettings, render_layout},
+};
+
+const AUDIO: &[&str] = &[
+    "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "aif", "aiff", "mp4", "wma",
+];
+type Key = (String, String, String);
+
+pub(super) fn normalize(value: &str) -> String {
+    value
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn key(artist: &str, album: &str, title: &str) -> Key {
+    (normalize(artist), normalize(album), normalize(title))
+}
+
+fn tags(path: &Path) -> Result<HashSet<Key>> {
+    let mut options = ParseOptions::new();
+    options.read_properties(false);
+    options.read_cover_art(false);
+    let file = Probe::open(path)?.options(options).read()?;
+    let mut keys = HashSet::new();
+    for tag in file.tags() {
+        if let (Some(album), Some(title)) = (tag.album(), tag.title()) {
+            for artist in tag
+                .get_strings(ItemKey::TrackArtist)
+                .chain(tag.get_strings(ItemKey::AlbumArtist))
+            {
+                keys.insert(key(artist, &album, &title));
+            }
+        }
+    }
+    Ok(keys)
+}
+
+#[derive(Default)]
+pub struct LibraryIndex {
+    files: HashMap<PathBuf, CachedTags>,
+    identities: HashSet<Key>,
+    stems: HashSet<PathBuf>,
+}
+
+struct CachedTags {
+    modified: SystemTime,
+    size: u64,
+    identities: HashSet<Key>,
+}
+
+impl LibraryIndex {
+    pub async fn refresh(self, root: PathBuf) -> Result<Self> {
+        tokio::task::spawn_blocking(move || self.read(root)).await?
+    }
+
+    fn read(mut self, root: PathBuf) -> Result<Self> {
+        self.identities.clear();
+        self.stems.clear();
+        let mut files = HashMap::new();
+        for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
+            !(entry.file_type().is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".audio-audit-"))
+        }) {
+            let entry = entry.context("Walk the music library")?;
+            let path = entry.path();
+            if !entry.file_type().is_file()
+                || !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| AUDIO.iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
+            {
+                continue;
+            }
+            self.stems.insert(path.with_extension(""));
+            let metadata = entry.metadata()?;
+            let modified = metadata.modified()?;
+            let size = metadata.len();
+            if let Some(cached) = self.files.remove(path)
+                && cached.modified == modified
+                && cached.size == size
+            {
+                self.identities.extend(cached.identities.iter().cloned());
+                files.insert(path.to_owned(), cached);
+                continue;
+            }
+            if let Ok(identities) = tags(path) {
+                self.identities.extend(identities.iter().cloned());
+                files.insert(
+                    path.to_owned(),
+                    CachedTags {
+                        modified,
+                        size,
+                        identities,
+                    },
+                );
+            }
+        }
+        self.files = files;
+        Ok(self)
+    }
+
+    pub fn exists(&self, dest: &Path, album: &Album, track: &Track, artists: &[Credit]) -> bool {
+        self.stems.contains(&dest.with_extension(""))
+            || artists.iter().chain(&album.artists).any(|credit| {
+                self.identities
+                    .contains(&key(&credit.name, &album.title, &track.title))
+            })
+    }
+
+    pub fn add(&mut self, dest: &Path, album: &Album, track: &Track, artists: &[Credit]) {
+        self.stems.insert(dest.with_extension(""));
+        self.identities.extend(
+            artists
+                .iter()
+                .chain(&album.artists)
+                .map(|credit| key(&credit.name, &album.title, &track.title)),
+        );
+    }
+}
+
+pub struct Library {
+    pub root: PathBuf,
+    settings: DownloadSettings,
+}
+
+fn folder_artist<'a>(album: &'a Album, artists: &'a [Credit]) -> Option<&'a str> {
+    let album_artist = album.artists.first().map(|credit| credit.name.as_str());
+    match album_artist {
+        Some(artist) if !artist.eq_ignore_ascii_case("Various Artists") => Some(artist),
+        _ => artists
+            .iter()
+            .chain(&album.artists)
+            .find(|credit| !credit.name.eq_ignore_ascii_case("Various Artists"))
+            .map(|credit| credit.name.as_str()),
+    }
+}
+
+impl Library {
+    pub fn new(root: PathBuf, settings: DownloadSettings) -> Result<Self> {
+        fs::create_dir_all(&root)?;
+        let root = root.canonicalize().context("Open the music directory")?;
+        Ok(Self { root, settings })
+    }
+
+    pub fn configure(&mut self, settings: DownloadSettings) {
+        self.settings = settings;
+    }
+
+    pub fn destination(
+        &self,
+        album: &Album,
+        track: &Track,
+        artists: &[Credit],
+        number: u32,
+    ) -> Result<PathBuf> {
+        let artist =
+            folder_artist(album, artists).context("YouTube Music album has no primary artist")?;
+        let mut destination = self.root.join(render_layout(
+            &self.settings.layout,
+            artist,
+            &album.title,
+            &track.title,
+            number,
+        )?);
+        destination
+            .as_mut_os_string()
+            .push(format!(".{}", self.settings.format.extension()));
+        Ok(destination)
+    }
+
+    async fn install_url(
+        &self,
+        url: &str,
+        dest: &Path,
+        album: &Album,
+        track: &Track,
+        artists: &[Credit],
+        number: u32,
+    ) -> Result<bool> {
+        let parent = dest.parent().context("Missing music destination")?;
+        let relative = parent.strip_prefix(&self.root)?;
+        let mut dir = self.root.clone();
+        for part in relative {
+            dir.push(part);
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            if !fs::symlink_metadata(&dir)?.is_dir() {
+                bail!("Invalid or symlinked music directory {}", dir.display());
+            }
+        }
+        let temp = tempfile::Builder::new()
+            .prefix(".audio-audit-")
+            .tempdir_in(parent)?;
+        let mut command = Command::new("yt-dlp");
+        command
+            .args([
+                "--ignore-config",
+                "--js-runtimes",
+                "node",
+                "--no-playlist",
+                "--no-progress",
+                "--quiet",
+                "--socket-timeout",
+                "30",
+                "-f",
+                "bestaudio/best",
+                "-x",
+                "--audio-format",
+                self.settings.format.extension(),
+                "-o",
+            ])
+            .arg(temp.path().join("track.%(ext)s"))
+            .arg("--")
+            .arg(url)
+            .kill_on_drop(true);
+        let output = timeout(Duration::from_secs(900), command.output())
+            .await
+            .context("YouTube download timed out")?
+            .context("Run yt-dlp")?;
+        if !output.status.success() {
+            let error = String::from_utf8_lossy(&output.stderr);
+            let detail = error
+                .lines()
+                .find(|line| line.starts_with("ERROR:"))
+                .unwrap_or("yt-dlp failed");
+            bail!("{detail}");
+        }
+
+        let audio = temp
+            .path()
+            .join(format!("track.{}", self.settings.format.extension()));
+        let mut tags = Tag::new(match self.settings.format {
+            AudioFormat::Mp3 => TagType::Id3v2,
+            AudioFormat::M4a => TagType::Mp4Ilst,
+            AudioFormat::Flac | AudioFormat::Opus => TagType::VorbisComments,
+        });
+        tags.set_artist(
+            artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        tags.insert_text(
+            ItemKey::AlbumArtist,
+            folder_artist(album, artists)
+                .context("YouTube Music album has no primary artist")?
+                .to_owned(),
+        );
+        tags.set_album(album.title.clone());
+        tags.set_title(track.title.clone());
+        tags.set_track(number);
+        tags.save_to_path(&audio, WriteOptions::default())
+            .context("Write audio tags")?;
+        match fs::hard_link(audio, dest) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error).context("Publish the tagged music file"),
+        }
+    }
+
+    pub async fn install(
+        &self,
+        dest: &Path,
+        album: &Album,
+        track: &Track,
+        artists: &[Credit],
+        number: u32,
+    ) -> Result<bool> {
+        let url = format!("https://www.youtube.com/watch?v={}", track.video);
+        self.install_url(&url, dest, album, track, artists, number)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compilation_uses_first_named_track_artist() {
+        let artist = |name: &str| Credit {
+            name: name.into(),
+            id: None,
+        };
+        let album = Album {
+            title: "Compilation".into(),
+            artists: vec![artist("Various Artists")],
+            tracks: vec![],
+        };
+        assert_eq!(
+            folder_artist(&album, &[artist("First"), artist("Second")]),
+            Some("First")
+        );
+        assert_eq!(folder_artist(&album, &[]), None);
+    }
+
+    #[test]
+    fn layout_preserves_literal_title_and_cannot_escape() -> Result<()> {
+        assert_eq!(
+            render_layout(
+                "{artist}/{album}/{track} - {song}",
+                "A",
+                "../B",
+                "C/{artist}",
+                1
+            )?,
+            PathBuf::from("A/_B/01 - C_{artist}"),
+        );
+        assert!(render_layout("../{song}", "A", "B", "C", 1).is_err());
+        Ok(())
+    }
+}
