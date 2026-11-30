@@ -30,10 +30,26 @@ impl AudioFormat {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct SidecarSettings {
+    pub cover: bool,
+    pub lyrics: bool,
+}
+
+impl Default for SidecarSettings {
+    fn default() -> Self {
+        Self {
+            cover: true,
+            lyrics: true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DownloadSettings {
     pub format: AudioFormat,
     pub layout: String,
+    pub sidecars: SidecarSettings,
 }
 
 impl DownloadSettings {
@@ -47,7 +63,11 @@ impl DownloadSettings {
             bail!("Use a folder layout of 512 characters or fewer.");
         }
         render_layout(&layout, "Artist", "Album", "Song", 1)?;
-        Ok(Self { format, layout })
+        Ok(Self {
+            format,
+            layout,
+            sidecars: SidecarSettings::default(),
+        })
     }
 }
 

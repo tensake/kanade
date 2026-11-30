@@ -93,3 +93,47 @@ if (themeForm) {
         });
     });
 }
+
+const trackList = document.querySelector("[data-track-list]");
+if (trackList) {
+    const rows = new Map(Array.from(trackList.querySelectorAll("[data-track-id]"), row => [
+        Number(row.dataset.trackId),
+        {
+            badge: row.querySelector(".ak-badge"),
+            download: row.querySelector(".track-download"),
+            error: row.querySelector(".track-error"),
+        },
+    ]));
+    let refreshing = false;
+
+    async function refreshTracks() {
+        if (refreshing || document.hidden) return;
+        refreshing = true;
+        try {
+            const response = await fetch(trackList.dataset.trackList, { signal: AbortSignal.timeout(5000) });
+            if (!response.ok) return;
+            const tracks = await response.json();
+            if (tracks.length !== rows.size || tracks.some(track => !rows.has(track.id))) {
+                // Reload the album groups when the catalog has changed.
+                window.location.reload();
+                return;
+            }
+            for (const track of tracks) {
+                const row = rows.get(track.id);
+                if (row.badge.textContent !== track.label) row.badge.textContent = track.label;
+                row.badge.dataset.tone = track.tone;
+                row.download.hidden = !track.downloadable;
+                row.error.hidden = !track.error;
+                const error = row.error.firstElementChild;
+                if (error.textContent !== (track.error ?? "")) error.textContent = track.error ?? "";
+            }
+        } catch {
+            // Keep the last known state visible until the next poll succeeds.
+        } finally {
+            refreshing = false;
+        }
+    }
+
+    setInterval(refreshTracks, 3000);
+    document.addEventListener("visibilitychange", refreshTracks);
+}

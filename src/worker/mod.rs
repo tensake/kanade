@@ -1,4 +1,5 @@
 mod library;
+mod sidecars;
 
 pub(crate) use library::Library;
 use library::{LibraryIndex, normalize};
@@ -14,7 +15,7 @@ use crate::{
         Album, Catalog, Track, credited,
         source::{Source, video},
     },
-    store::{ScanResult, Store, Watch},
+    store::{DownloadTrack, ScanResult, Store, Watch},
 };
 
 #[derive(Default, Deserialize, Serialize)]
@@ -39,6 +40,7 @@ impl Baseline {
 }
 
 enum ScanMode {
+    Count,
     Backfill,
     Capture(Baseline),
     NewOnly(Baseline),
@@ -47,10 +49,12 @@ enum ScanMode {
 #[derive(Default)]
 struct Report {
     name: Option<String>,
+    artwork: Option<url::Url>,
     downloaded: usize,
     skipped: usize,
     unverified: usize,
     failed: usize,
+    metadata_failed: bool,
     first_error: Option<String>,
     songs: HashSet<(String, String, String)>,
     albums: HashSet<(String, String)>,
@@ -64,7 +68,7 @@ impl Report {
         }
     }
 
-    fn synced(&mut self, album: &Album, track: &Track) {
+    fn count(&mut self, album: &Album, track: &Track) {
         let album_key = (normalize(&album.artists[0].name), normalize(&album.title));
         self.songs.insert((
             album_key.0.clone(),
@@ -87,18 +91,20 @@ impl Report {
 }
 
 async fn scan(
-    catalog: &Catalog,
+    catalog: &mut Catalog,
     library: &Library,
     index: &mut LibraryIndex,
-    src: Source,
+    store: &Store,
+    watch: &Watch,
     mode: &mut ScanMode,
 ) -> Result<Report> {
-    let selected = catalog.select(src).await?;
-    if !matches!(mode, ScanMode::Capture(_)) {
-        *index = std::mem::take(index).refresh(library.root.clone()).await?;
-    }
+    let source = Source::parse(&watch.url).map_err(anyhow::Error::msg)?;
+    let selected = catalog.select(source).await?;
+    *index = std::mem::take(index).refresh(library.root.clone()).await?;
+    let mut seen = HashSet::new();
     let mut report = Report {
         name: selected.name,
+        artwork: selected.artwork,
         ..Report::default()
     };
 
@@ -109,6 +115,7 @@ async fn scan(
         {
             Ok(album) => album,
             Err(error) => {
+                report.metadata_failed = true;
                 report.fail(&release_id, error);
                 continue;
             }
@@ -116,6 +123,7 @@ async fn scan(
         let owner = selected.owner.as_deref();
         if owner.is_none() {
             report.name = Some(album.title.clone());
+            report.artwork.clone_from(&album.cover);
         }
         let full = selection.full && owner.is_none_or(|owner| credited(&album.artists, owner));
         if album.artists.is_empty() || (!full && selection.songs.is_empty()) {
@@ -140,35 +148,16 @@ async fn scan(
                 report.unverified += 1;
                 continue;
             }
-            match mode {
-                ScanMode::Capture(baseline) => {
-                    baseline.record(&album, &track.video, &track.title);
-                    continue;
-                }
-                ScanMode::NewOnly(baseline) if baseline.contains(&album, track) => continue,
-                _ => {}
+            if let ScanMode::Capture(baseline) = mode {
+                baseline.record(&album, &track.video, &track.title);
             }
-            if !track.available {
-                report.unverified += 1;
-                continue;
-            }
-            let number = index_in_album as u32 + 1;
             let mut artists = track.artists.clone();
             if let Some(owner) = owner {
-                if artists.is_empty() {
-                    // For an owned release, existing files need no second metadata lookup.
-                    if full
-                        && library
-                            .destination(&album, track, &[], number)
-                            .is_ok_and(|dest| index.exists(&dest, &album, track, &[]))
-                    {
-                        report.skipped += 1;
-                        report.synced(&album, track);
-                        continue;
-                    }
+                if artists.is_empty() && track.available {
                     match catalog.track_credits(&track.video).await {
                         Ok(credits) => artists = credits,
                         Err(error) => {
+                            report.metadata_failed = true;
                             report.fail(&track.title, error);
                             continue;
                         }
@@ -178,7 +167,10 @@ async fn scan(
                     report.unverified += 1;
                     continue;
                 }
-            } else if artists.is_empty() {
+            }
+            report.count(&album, track);
+            let number = index_in_album as u32 + 1;
+            if artists.is_empty() {
                 if album
                     .artists
                     .first()
@@ -187,6 +179,7 @@ async fn scan(
                     match catalog.track_credits(&track.video).await {
                         Ok(credits) => artists = credits,
                         Err(error) => {
+                            report.metadata_failed = true;
                             report.fail(&track.title, error);
                             continue;
                         }
@@ -196,8 +189,32 @@ async fn scan(
                     artists.clone_from(&album.artists);
                 }
             }
+            let key = serde_json::to_string(&(
+                normalize(&album.artists[0].name),
+                normalize(&album.title),
+                normalize(&track.title),
+            ))?;
+            let item = DownloadTrack {
+                album: Album {
+                    title: album.title.clone(),
+                    artists: album.artists.clone(),
+                    tracks: vec![],
+                    cover: album.cover.clone(),
+                    thumbnail: album.thumbnail.clone(),
+                },
+                track: track.clone(),
+                artists: artists.clone(),
+                number,
+            };
+            if !store.observe_track(watch, key.clone(), &item).await? {
+                return Ok(report);
+            }
+            seen.insert(key.clone());
+            let read_only = matches!(mode, ScanMode::Count | ScanMode::Capture(_))
+                || matches!(mode, ScanMode::NewOnly(baseline) if baseline.contains(&album, track));
             let dest = match library.destination(&album, track, &artists, number) {
                 Ok(path) => path,
+                Err(_) if read_only || !track.available => continue,
                 Err(error) => {
                     report.fail(&track.title, error);
                     continue;
@@ -205,7 +222,27 @@ async fn scan(
             };
             if index.exists(&dest, &album, track, &artists) {
                 report.skipped += 1;
-                report.synced(&album, track);
+                store
+                    .remember_install(&key, index.existing_file(&dest, &album, track, &artists))
+                    .await?;
+                if !read_only
+                    && (library.settings.sidecars.cover || library.settings.sidecars.lyrics)
+                    && let Some(audio) = index.matched_file(&album, track, &artists)
+                {
+                    library
+                        .save_sidecars(
+                            catalog,
+                            audio,
+                            &album,
+                            track,
+                            &artists,
+                            audio.parent() == dest.parent(),
+                        )
+                        .await;
+                }
+                continue;
+            }
+            if read_only || !track.available || store.installed_before(&key).await? {
                 continue;
             }
             match library
@@ -213,13 +250,16 @@ async fn scan(
                 .await
             {
                 Ok(installed) => {
+                    store.remember_install(&key, Some(&dest)).await?;
                     if installed {
-                        report.downloaded += 1
+                        report.downloaded += 1;
+                        library
+                            .save_sidecars(catalog, &dest, &album, track, &artists, true)
+                            .await;
                     } else {
                         report.skipped += 1
                     }
                     index.add(&dest, &album, track, &artists);
-                    report.synced(&album, track);
                 }
                 Err(error) => report.fail(&track.title, error),
             }
@@ -228,18 +268,22 @@ async fn scan(
             report.unverified += unmatched.len();
         }
     }
+    if !report.metadata_failed {
+        store.catalog_complete(watch, seen).await?;
+    }
     Ok(report)
 }
 
 async fn scan_watch(
     store: &Store,
     watch: &Watch,
-    catalog: &Catalog,
+    catalog: &mut Catalog,
     library: &mut Library,
     index: &mut LibraryIndex,
 ) -> Result<ScanResult> {
-    let src = Source::parse(&watch.url).map_err(anyhow::Error::msg)?;
-    let mut mode = if !watch.new_only {
+    let mut mode = if watch.count_only {
+        ScanMode::Count
+    } else if !watch.new_only {
         ScanMode::Backfill
     } else if let Some(value) = &watch.baseline {
         ScanMode::NewOnly(serde_json::from_str(value).context("Read saved release baseline")?)
@@ -247,9 +291,15 @@ async fn scan_watch(
         ScanMode::Capture(Baseline::default())
     };
     library.configure(store.download_settings().await?);
-    let report = scan(catalog, library, index, src, &mut mode).await?;
+    let report = scan(catalog, library, index, store, watch, &mut mode).await?;
     let success = report.failed == 0;
-    let mut status = report.status();
+    let mut status = if !watch.enabled {
+        "Paused".to_owned()
+    } else if watch.count_only && success {
+        watch.status.clone()
+    } else {
+        report.status()
+    };
     let baseline = match mode {
         ScanMode::Capture(baseline) if success => {
             status = format!(
@@ -264,23 +314,103 @@ async fn scan_watch(
         status,
         success,
         source_name: report.name,
+        artwork: report.artwork.map(Into::into),
         baseline,
-        counts: success.then_some((report.songs.len() as i64, report.albums.len() as i64)),
+        counts: (!report.metadata_failed)
+            .then_some((report.songs.len() as i64, report.albums.len() as i64)),
     })
+}
+
+async fn download_requested(
+    store: &Store,
+    catalog: &mut Catalog,
+    library: &mut Library,
+    index: &mut LibraryIndex,
+    key: &str,
+    payload: &str,
+) -> Result<()> {
+    let DownloadTrack {
+        album,
+        track,
+        artists,
+        number,
+    } = serde_json::from_str(payload)?;
+    anyhow::ensure!(
+        track.available && video(&track.video),
+        "Track is unavailable"
+    );
+    library.configure(store.download_settings().await?);
+    *index = std::mem::take(index).refresh(library.root.clone()).await?;
+    let dest = library.destination(&album, &track, &artists, number)?;
+    if index.exists(&dest, &album, &track, &artists) {
+        store
+            .remember_install(key, index.existing_file(&dest, &album, &track, &artists))
+            .await?;
+        if let Some(audio) = index.matched_file(&album, &track, &artists) {
+            library
+                .save_sidecars(
+                    catalog,
+                    audio,
+                    &album,
+                    &track,
+                    &artists,
+                    audio.parent() == dest.parent(),
+                )
+                .await;
+        }
+    } else {
+        let installed = library
+            .install(&dest, &album, &track, &artists, number)
+            .await?;
+        store.remember_install(key, Some(&dest)).await?;
+        index.add(&dest, &album, &track, &artists);
+        if installed {
+            library
+                .save_sidecars(catalog, &dest, &album, &track, &artists, true)
+                .await;
+        }
+    }
+    Ok(())
 }
 
 pub async fn run(
     store: Store,
     wake: std::sync::Arc<Notify>,
-    catalog: Catalog,
+    mut catalog: Catalog,
     mut library: Library,
     interval: i64,
 ) {
     let mut index = LibraryIndex::default();
     loop {
+        match store.claim_track().await {
+            Ok(Some((id, key, payload))) => {
+                let error = download_requested(
+                    &store,
+                    &mut catalog,
+                    &mut library,
+                    &mut index,
+                    &key,
+                    &payload,
+                )
+                .await
+                .err()
+                .map(|error| format!("{error:#}").chars().take(400).collect());
+                while let Err(error) = store.finish_track(id, error.clone()).await {
+                    eprintln!("Save requested download result: {error:#}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                continue;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("Claim requested download: {error:#}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        }
         match store.claim().await {
             Ok(Some(watch)) => {
-                let result = scan_watch(&store, &watch, &catalog, &mut library, &mut index)
+                let result = scan_watch(&store, &watch, &mut catalog, &mut library, &mut index)
                     .await
                     .unwrap_or_else(|error| ScanResult {
                         status: format!("Scan failed: {error:#}")
@@ -289,6 +419,7 @@ pub async fn run(
                             .collect(),
                         success: false,
                         source_name: None,
+                        artwork: None,
                         baseline: None,
                         counts: None,
                     });

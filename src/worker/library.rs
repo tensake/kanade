@@ -60,8 +60,9 @@ fn tags(path: &Path) -> Result<HashSet<Key>> {
 #[derive(Default)]
 pub struct LibraryIndex {
     files: HashMap<PathBuf, CachedTags>,
-    identities: HashSet<Key>,
-    stems: HashSet<PathBuf>,
+    locations: HashMap<Key, PathBuf>,
+    ambiguous: HashSet<Key>,
+    stems: HashMap<PathBuf, PathBuf>,
 }
 
 struct CachedTags {
@@ -76,7 +77,8 @@ impl LibraryIndex {
     }
 
     fn read(mut self, root: PathBuf) -> Result<Self> {
-        self.identities.clear();
+        self.locations.clear();
+        self.ambiguous.clear();
         self.stems.clear();
         let mut files = HashMap::new();
         for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
@@ -96,7 +98,9 @@ impl LibraryIndex {
             {
                 continue;
             }
-            self.stems.insert(path.with_extension(""));
+            self.stems
+                .entry(path.with_extension(""))
+                .or_insert_with(|| path.to_owned());
             let metadata = entry.metadata()?;
             let modified = metadata.modified()?;
             let size = metadata.len();
@@ -104,12 +108,12 @@ impl LibraryIndex {
                 && cached.modified == modified
                 && cached.size == size
             {
-                self.identities.extend(cached.identities.iter().cloned());
+                self.record_locations(path, cached.identities.iter().cloned());
                 files.insert(path.to_owned(), cached);
                 continue;
             }
             if let Ok(identities) = tags(path) {
-                self.identities.extend(identities.iter().cloned());
+                self.record_locations(path, identities.iter().cloned());
                 files.insert(
                     path.to_owned(),
                     CachedTags {
@@ -125,27 +129,76 @@ impl LibraryIndex {
     }
 
     pub fn exists(&self, dest: &Path, album: &Album, track: &Track, artists: &[Credit]) -> bool {
-        self.stems.contains(&dest.with_extension(""))
+        self.stems.contains_key(&dest.with_extension(""))
             || artists.iter().chain(&album.artists).any(|credit| {
-                self.identities
-                    .contains(&key(&credit.name, &album.title, &track.title))
+                self.locations
+                    .contains_key(&key(&credit.name, &album.title, &track.title))
             })
     }
 
     pub fn add(&mut self, dest: &Path, album: &Album, track: &Track, artists: &[Credit]) {
-        self.stems.insert(dest.with_extension(""));
-        self.identities.extend(
+        self.stems.insert(dest.with_extension(""), dest.to_owned());
+        self.record_locations(
+            dest,
             artists
                 .iter()
                 .chain(&album.artists)
                 .map(|credit| key(&credit.name, &album.title, &track.title)),
         );
     }
+
+    fn record_locations(&mut self, path: &Path, identities: impl IntoIterator<Item = Key>) {
+        for identity in identities {
+            if let Some(existing) = self.locations.get(&identity) {
+                if existing != path {
+                    self.ambiguous.insert(identity);
+                }
+            } else {
+                self.locations.insert(identity, path.to_owned());
+            }
+        }
+    }
+
+    pub fn existing_file(
+        &self,
+        dest: &Path,
+        album: &Album,
+        track: &Track,
+        artists: &[Credit],
+    ) -> Option<&Path> {
+        self.matched_file(album, track, artists)
+            .or_else(|| {
+                self.stems
+                    .get(&dest.with_extension(""))
+                    .map(PathBuf::as_path)
+            })
+            .or_else(|| {
+                artists.iter().chain(&album.artists).find_map(|credit| {
+                    self.locations
+                        .get(&key(&credit.name, &album.title, &track.title))
+                        .map(PathBuf::as_path)
+                })
+            })
+    }
+
+    pub fn matched_file(&self, album: &Album, track: &Track, artists: &[Credit]) -> Option<&Path> {
+        let mut path = None;
+        for credit in artists.iter().chain(&album.artists) {
+            let identity = key(&credit.name, &album.title, &track.title);
+            if let Some(location) = self.locations.get(&identity).map(PathBuf::as_path) {
+                if self.ambiguous.contains(&identity) || path.is_some_and(|path| path != location) {
+                    return None;
+                }
+                path = Some(location);
+            }
+        }
+        path
+    }
 }
 
 pub struct Library {
     pub root: PathBuf,
-    settings: DownloadSettings,
+    pub(super) settings: DownloadSettings,
 }
 
 fn folder_artist<'a>(album: &'a Album, artists: &'a [Credit]) -> Option<&'a str> {
@@ -313,6 +366,8 @@ mod tests {
         };
         let album = Album {
             title: "Compilation".into(),
+            cover: None,
+            thumbnail: None,
             artists: vec![artist("Various Artists")],
             tracks: vec![],
         };

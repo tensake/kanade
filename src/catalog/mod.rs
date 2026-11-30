@@ -16,6 +16,7 @@ use ytmusicapi::{
     },
 };
 
+mod sidecars;
 pub(crate) mod source;
 
 use source::Source;
@@ -23,30 +24,37 @@ use source::Source;
 pub struct Catalog {
     api: YTMusic,
     http: reqwest::Client,
+    lrclib_after: Option<std::time::Instant>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Credit {
     pub name: String,
     pub id: Option<String>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Track {
     pub video: String,
     pub title: String,
     pub artists: Vec<Credit>,
     pub available: bool,
+    pub duration: Option<u64>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Album {
     pub title: String,
     pub artists: Vec<Credit>,
     pub tracks: Vec<Track>,
+    pub cover: Option<url::Url>,
+    pub thumbnail: Option<url::Url>,
 }
 
 pub struct Selection {
     pub owner: Option<String>,
     pub name: Option<String>,
+    pub artwork: Option<url::Url>,
     pub releases: BTreeMap<String, Release>,
     pub playlist: Option<String>,
 }
@@ -179,6 +187,7 @@ fn parse_album(response: Value) -> Result<(Album, Option<String>)> {
             title: text(&row["title"]).into(),
             artists: credits(&row["artists"]),
             available: row["isAvailable"].as_bool() != Some(false),
+            duration: row["duration_seconds"].as_u64(),
         })
         .collect();
     let playlist = meta
@@ -190,6 +199,10 @@ fn parse_album(response: Value) -> Result<(Album, Option<String>)> {
             title: title.into(),
             artists,
             tracks,
+            cover: meta.get("thumbnails").and_then(sidecars::album_cover_url),
+            thumbnail: meta
+                .get("thumbnails")
+                .and_then(sidecars::album_thumbnail_url),
         },
         playlist,
     ))
@@ -199,6 +212,7 @@ impl Catalog {
     pub fn new() -> Result<Self> {
         Ok(Self {
             api: YTMusic::new()?,
+            lrclib_after: None,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
@@ -228,32 +242,17 @@ impl Catalog {
     }
 
     pub async fn select(&self, source: Source) -> Result<Selection> {
-        let (owner, name, releases, playlist) = match source {
+        let (id, playlist) = match source {
             Source::Handle(url) => {
                 let id = self
                     .resolve_url(&url, "MUSIC_PAGE_TYPE_ARTIST")
                     .await?
                     .filter(|id| source::channel(id))
                     .context("The handle did not resolve to a YouTube Music artist")?;
-                let (owner, name, releases) = self.artist(&id).await?;
-                (Some(owner), name, releases, None)
+                return self.artist(&id).await;
             }
-            Source::Artist(id) => {
-                let (owner, name, releases) = self.artist(&id).await?;
-                (Some(owner), name, releases, None)
-            }
-            Source::Album(id) => (
-                None,
-                None,
-                BTreeMap::from([(
-                    id,
-                    Release {
-                        full: true,
-                        ..Release::default()
-                    },
-                )]),
-                None,
-            ),
+            Source::Artist(id) => return self.artist(&id).await,
+            Source::Album(id) => (id, None),
             Source::Playlist(playlist) => {
                 let url = format!("{}/playlist?list={playlist}", source::BASE);
                 let id = self
@@ -261,32 +260,25 @@ impl Catalog {
                     .await?
                     .filter(|id| source::album(id))
                     .context("YouTube Music could not resolve this album playlist")?;
-                (
-                    None,
-                    None,
-                    BTreeMap::from([(
-                        id,
-                        Release {
-                            full: true,
-                            ..Release::default()
-                        },
-                    )]),
-                    Some(playlist),
-                )
+                (id, Some(playlist))
             }
         };
         Ok(Selection {
-            owner,
-            name,
-            releases,
+            owner: None,
+            name: None,
+            artwork: None,
+            releases: BTreeMap::from([(
+                id,
+                Release {
+                    full: true,
+                    ..Release::default()
+                },
+            )]),
             playlist,
         })
     }
 
-    async fn artist(
-        &self,
-        id: &str,
-    ) -> Result<(String, Option<String>, BTreeMap<String, Release>)> {
+    async fn artist(&self, id: &str) -> Result<Selection> {
         let response = self.browse(json!({"browseId": id})).await?;
         let header = response
             .pointer(ARTIST_HEADER)
@@ -356,7 +348,13 @@ impl Catalog {
                 }
             }
         }
-        Ok((owner, name, releases))
+        Ok(Selection {
+            owner: Some(owner),
+            name,
+            artwork: sidecars::artist_banner_url(header),
+            releases,
+            playlist: None,
+        })
     }
 
     async fn release_shelf(&self, id: &str, params: &str) -> Result<Vec<String>> {
@@ -518,9 +516,12 @@ mod tests {
             title: title.into(),
             artists: vec![],
             available: true,
+            duration: None,
         };
         let mut album = Album {
             title: "Kasane Interlink".into(),
+            cover: None,
+            thumbnail: None,
             artists: vec![],
             tracks: vec![
                 track("lJWzk4K9mjc", "Frail Flight"),

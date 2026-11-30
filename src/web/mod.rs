@@ -1,3 +1,5 @@
+mod watch;
+
 use std::sync::Arc;
 
 use aikyatchi::{
@@ -17,7 +19,7 @@ use tokio::sync::Notify;
 
 use crate::{
     catalog::source::Source,
-    settings::{AudioFormat, DownloadSettings},
+    settings::{AudioFormat, DownloadSettings, SidecarSettings},
     store::{PAGE_SIZE, Store, Watch},
 };
 
@@ -46,6 +48,17 @@ struct WatchForm {
 struct DownloadsForm {
     format: String,
     layout: String,
+    cover: Option<String>,
+    lyrics: Option<String>,
+}
+
+impl DownloadsForm {
+    fn sidecars(&self) -> SidecarSettings {
+        SidecarSettings {
+            cover: self.cover.is_some(),
+            lyrics: self.lyrics.is_some(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -61,6 +74,12 @@ pub fn router(state: App) -> Router {
     Router::new()
         .route("/", get(dashboard))
         .route("/watch-status", get(watch_status))
+        .route("/watches/{id}", get(watch::detail))
+        .route("/watches/{id}/tracks", get(watch::statuses))
+        .route(
+            "/watches/{id}/tracks/{track}/download",
+            post(watch::download),
+        )
         .route("/settings", get(settings))
         .route("/settings/downloads", get(downloads).post(save_downloads))
         .route("/settings/theme", post(save_theme))
@@ -261,10 +280,12 @@ fn EditFields(watch: Watch, in_dialog: bool) -> impl IntoView {
 }
 
 fn watch_counts(watch: &Watch) -> String {
-    let (songs, albums) = (watch.synced_songs, watch.synced_albums);
+    let (Some(songs), Some(albums)) = (watch.total_songs, watch.total_albums) else {
+        return "Catalog totals pending".into();
+    };
     let song_label = if songs == 1 { "song" } else { "songs" };
     let album_label = if albums == 1 { "album" } else { "albums" };
-    format!("{songs} {song_label} · {albums} {album_label} synced")
+    format!("{songs} {song_label} · {albums} {album_label}")
 }
 
 #[component]
@@ -288,14 +309,6 @@ fn WatchCard(watch: Watch) -> impl IntoView {
         Some(Source::Album(_) | Source::Playlist(_)) => "Album",
         None => "Watch",
     };
-    let name_view = if let Some(source) = source {
-        view! { <Link href=source.url() class="watch-title">
-            <span data-watch-title="">{name.clone()}</span>{icon(LINK_OUT).run()}
-        </Link> }
-        .into_any()
-    } else {
-        view! { <span data-watch-title="">{name.clone()}</span> }.into_any()
-    };
     let dialog_id = format!("edit-watch-{id}");
     let heading_id = format!("edit-heading-{id}");
     let labelled_by = heading_id.clone();
@@ -303,7 +316,7 @@ fn WatchCard(watch: Watch) -> impl IntoView {
         <article class="watch-row" data-watch-id=id.to_string()>
             <div class="watch-description">
                 <div class="watch-type">{kind}</div>
-                <h3>{name_view}</h3>
+                <h3><Link href=format!("/watches/{id}") class="watch-title"><span data-watch-title="">{name}</span></Link></h3>
                 <p class="watch-alias" data-watch-alias="" hidden=alias_hidden>{alias}</p>
                 <p class="watch-counts" data-watch-counts="">{counts}</p>
             </div>
@@ -489,14 +502,14 @@ async fn settings(headers: HeaderMap) -> Html<String> {
 
 fn download_page(
     theme: ThemeId,
-    selected: String,
-    layout: String,
+    form: DownloadsForm,
     feedback: Option<(Tone, String)>,
 ) -> Html<String> {
+    let sidecars = form.sidecars();
     Owner::new().with(|| {
         let formats = AudioFormat::ALL.into_iter().map(|format| {
             let extension = format.extension();
-            let checked = selected == extension;
+            let checked = form.format == extension;
             view! {
                 <label class="format-option">
                     <input type="radio" name="format" value=extension checked=checked required />
@@ -513,7 +526,7 @@ fn download_page(
                         <div class="ak-cluster">{formats}</div>
                     </fieldset>
                     <Field label="Folder layout" hint="Relative to the music folder. Use {artist}, {album}, {track}, and {song}. The file extension is added automatically." hint_id="folder-layout-hint">
-                        <input name="layout" class="ak-input" type="text" value=layout required maxlength="512"
+                        <input name="layout" class="ak-input" type="text" value=form.layout required maxlength="512"
                             list="folder-layout-examples" aria-describedby="folder-layout-hint" spellcheck="false" />
                     </Field>
                     <datalist id="folder-layout-examples">
@@ -522,6 +535,13 @@ fn download_page(
                         <option value="{artist}/{song}" />
                         <option value="{album}/{song}" />
                     </datalist>
+                    <fieldset class="format-field">
+                        <legend>"Extra files"</legend>
+                        <div class="ak-stack">
+                            <Checkbox name="cover" label="Automatically download cover for songs" checked=sidecars.cover />
+                            <Checkbox name="lyrics" label="Automatically download lyrics for songs" checked=sidecars.lyrics />
+                        </div>
+                    </fieldset>
                     <div class="ak-cluster">
                         <Button kind=ButtonType::Submit icon=icon(SAVE)>"Save download settings"</Button>
                     </div>
@@ -548,8 +568,12 @@ async fn downloads(
                 .then(|| (Tone::Success, "Download settings saved.".into()));
             download_page(
                 theme,
-                settings.format.extension().into(),
-                settings.layout,
+                DownloadsForm {
+                    format: settings.format.extension().into(),
+                    layout: settings.layout,
+                    cover: settings.sidecars.cover.then(|| "on".into()),
+                    lyrics: settings.sidecars.lyrics.then(|| "on".into()),
+                },
                 feedback,
             )
             .into_response()
@@ -567,21 +591,17 @@ async fn save_downloads(
         return StatusCode::FORBIDDEN.into_response();
     }
     let theme = theme(&headers);
-    let settings = match DownloadSettings::new(&form.format, form.layout.clone()) {
+    let mut settings = match DownloadSettings::new(&form.format, form.layout.clone()) {
         Ok(settings) => settings,
         Err(error) => {
             return (
                 StatusCode::BAD_REQUEST,
-                download_page(
-                    theme,
-                    form.format,
-                    form.layout,
-                    Some((Tone::Danger, error.to_string())),
-                ),
+                download_page(theme, form, Some((Tone::Danger, error.to_string()))),
             )
                 .into_response();
         }
     };
+    settings.sidecars = form.sidecars();
     match app.store.save_download_settings(settings).await {
         Ok(()) => Redirect::to("/settings/downloads?saved=1").into_response(),
         Err(error) => internal_error(error, theme),

@@ -1,3 +1,7 @@
+mod tracks;
+
+pub(crate) use tracks::{DownloadTrack, WatchTrack};
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -8,14 +12,14 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::settings::{DEFAULT_LAYOUT, DownloadSettings};
+use crate::settings::{DEFAULT_LAYOUT, DownloadSettings, SidecarSettings};
 use tokio_rusqlite::{
     Connection,
     rusqlite::{OptionalExtension, Row, TransactionBehavior, params},
 };
 
 pub(crate) const PAGE_SIZE: i64 = 24;
-const COLUMNS: &str = "id, label, url, enabled, status, phase, revision, source_name, new_only, synced_songs, synced_albums";
+const COLUMNS: &str = "id, label, url, enabled, status, phase, revision, source_name, new_only, total_songs, total_albums, artwork";
 
 #[derive(Clone)]
 pub(crate) struct Store(Connection);
@@ -30,10 +34,12 @@ pub(crate) struct Watch {
     pub phase: String,
     revision: i64,
     pub source_name: Option<String>,
+    pub artwork: Option<String>,
     pub new_only: bool,
     pub baseline: Option<String>,
-    pub synced_songs: i64,
-    pub synced_albums: i64,
+    pub total_songs: Option<i64>,
+    pub total_albums: Option<i64>,
+    pub count_only: bool,
 }
 
 #[derive(Clone)]
@@ -41,6 +47,7 @@ pub(crate) struct ScanResult {
     pub status: String,
     pub success: bool,
     pub source_name: Option<String>,
+    pub artwork: Option<String>,
     pub baseline: Option<String>,
     pub counts: Option<(i64, i64)>,
 }
@@ -64,9 +71,11 @@ fn row(row: &Row<'_>) -> tokio_rusqlite::rusqlite::Result<Watch> {
         revision: row.get(6)?,
         source_name: row.get(7)?,
         new_only: row.get(8)?,
-        baseline: row.get(11)?,
-        synced_songs: row.get(9)?,
-        synced_albums: row.get(10)?,
+        artwork: row.get(11)?,
+        baseline: row.get(12)?,
+        total_songs: row.get(9)?,
+        total_albums: row.get(10)?,
+        count_only: row.get(13)?,
     })
 }
 
@@ -102,6 +111,7 @@ impl Store {
         db.call_raw(move |db| -> Result<()> {
             db.execute_batch(
                 "PRAGMA journal_mode = WAL;
+                 PRAGMA foreign_keys = ON;
                  CREATE TABLE IF NOT EXISTS watches (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     label TEXT NOT NULL,
@@ -167,8 +177,37 @@ impl Store {
                 )?;
                 tx.pragma_update(None, "user_version", 3)?;
             }
+            if version < 4 {
+                tx.execute_batch(
+                    "ALTER TABLE watches ADD COLUMN total_songs INTEGER;
+                     ALTER TABLE watches ADD COLUMN total_albums INTEGER;
+                     CREATE INDEX watches_totals_pending ON watches(next_scan, id)
+                         WHERE enabled=1 AND phase='complete' AND total_songs IS NULL;",
+                )?;
+                tx.pragma_update(None, "user_version", 4)?;
+            }
+            if version < 5 {
+                tx.execute_batch(
+                    "ALTER TABLE download_settings ADD COLUMN cover INTEGER NOT NULL DEFAULT 1;
+                     ALTER TABLE download_settings ADD COLUMN lyrics INTEGER NOT NULL DEFAULT 1;",
+                )?;
+                tx.pragma_update(None, "user_version", 5)?;
+            }
+            if version < 6 {
+                tracks::migrate(&tx)?;
+                tx.pragma_update(None, "user_version", 6)?;
+            }
+            if version < 7 {
+                tx.execute_batch(
+                    "ALTER TABLE watches ADD COLUMN artwork TEXT;
+                     UPDATE watches SET catalog_ready=0;",
+                )?;
+                tx.pragma_update(None, "user_version", 7)?;
+            }
+            tx.execute("UPDATE watch_tracks SET job=1 WHERE job=2", [])?;
             tx.execute(
-                "UPDATE watches SET phase='queued', status='Queued after restart', next_scan=0
+                "UPDATE watches SET phase=CASE WHEN enabled=1 THEN 'queued' ELSE 'paused' END,
+                    status=CASE WHEN enabled=1 THEN 'Queued after restart' ELSE 'Paused' END, next_scan=0
                  WHERE phase='running'",
                 [],
             )?;
@@ -180,25 +219,32 @@ impl Store {
     }
 
     pub async fn download_settings(&self) -> Result<DownloadSettings> {
-        let (format, layout): (String, String) = self
+        let (format, layout, cover, lyrics): (String, String, bool, bool) = self
             .0
             .call(|db| {
                 db.query_row(
-                    "SELECT format, layout FROM download_settings WHERE id=1",
+                    "SELECT format, layout, cover, lyrics FROM download_settings WHERE id=1",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
             })
             .await?;
-        DownloadSettings::new(&format, layout)
+        let mut settings = DownloadSettings::new(&format, layout)?;
+        settings.sidecars = SidecarSettings { cover, lyrics };
+        Ok(settings)
     }
 
     pub async fn save_download_settings(&self, settings: DownloadSettings) -> Result<()> {
         self.0
             .call(move |db| {
                 db.execute(
-                    "UPDATE download_settings SET format=?, layout=? WHERE id=1",
-                    params![settings.format.extension(), settings.layout],
+                    "UPDATE download_settings SET format=?, layout=?, cover=?, lyrics=? WHERE id=1",
+                    params![
+                        settings.format.extension(),
+                        settings.layout,
+                        settings.sidecars.cover,
+                        settings.sidecars.lyrics
+                    ],
                 )
             })
             .await?;
@@ -210,7 +256,7 @@ impl Store {
             .0
             .call(move |db| -> tokio_rusqlite::rusqlite::Result<_> {
                 db.prepare(&format!(
-                    "SELECT {COLUMNS}, NULL FROM watches WHERE id > ? ORDER BY id LIMIT ?"
+                    "SELECT {COLUMNS}, NULL, 0 FROM watches WHERE id > ? ORDER BY id LIMIT ?"
                 ))?
                 .query_map(params![after, PAGE_SIZE + 1], row)?
                 .collect::<Result<Vec<_>, _>>()
@@ -223,7 +269,7 @@ impl Store {
             .0
             .call(move |db| {
                 db.query_row(
-                    &format!("SELECT {COLUMNS}, NULL FROM watches WHERE id=?"),
+                    &format!("SELECT {COLUMNS}, NULL, 0 FROM watches WHERE id=?"),
                     [id],
                     row,
                 )
@@ -247,15 +293,24 @@ impl Store {
         };
         let changed = self.0.call(move |db| -> tokio_rusqlite::rusqlite::Result<_> {
             match id {
-                Some(id) => db.execute(
+                Some(id) => {
+                    let tx = db.transaction()?;
+                    tx.execute("DELETE FROM watch_tracks WHERE watch_id=? AND EXISTS(SELECT 1 FROM watches WHERE id=? AND url<>?)",
+                        params![id, id, url])?;
+                    let changed = tx.execute(
                     "UPDATE watches SET source_name=CASE WHEN url=?1 THEN source_name END,
                      baseline=CASE WHEN url=?1 THEN baseline END,
-                     synced_songs=CASE WHEN url=?1 THEN synced_songs ELSE 0 END,
-                     synced_albums=CASE WHEN url=?1 THEN synced_albums ELSE 0 END,
+                     artwork=CASE WHEN url=?1 THEN artwork END,
+                     catalog_ready=CASE WHEN url=?1 THEN catalog_ready ELSE 0 END,
+                     total_songs=CASE WHEN url=?1 THEN total_songs END,
+                     total_albums=CASE WHEN url=?1 THEN total_albums END,
                      label=?, url=?, enabled=?, status=?, phase=?,
                      revision=revision+1, next_scan=0 WHERE id=?",
                     params![url, label, url, enabled, status, phase, id],
-                ),
+                    )?;
+                    tx.commit()?;
+                    Ok(changed)
+                }
                 None => db.execute(
                     "INSERT INTO watches(label, url, enabled, status, phase, new_only) VALUES (?, ?, ?, ?, ?, ?)",
                     params![label, url, enabled, status, phase, new_only],
@@ -281,8 +336,10 @@ impl Store {
                 let watch = tx
                     .query_row(
                         &format!(
-                            "SELECT {COLUMNS}, baseline FROM watches
-                          WHERE enabled=1 AND phase <> 'running' AND next_scan <= ?
+                            "SELECT {COLUMNS}, baseline, (enabled=0 OR next_scan > ?1) FROM watches
+                          WHERE (enabled=1 AND phase <> 'running'
+                            AND (next_scan <= ?1 OR (phase='complete' AND (total_songs IS NULL OR catalog_ready=0))))
+                            OR (enabled=0 AND phase='paused' AND catalog_ready=0 AND next_scan <= ?1)
                           ORDER BY next_scan, id LIMIT 1"
                         ),
                         [now()],
@@ -302,21 +359,30 @@ impl Store {
     }
 
     pub async fn finish(&self, watch: Watch, result: ScanResult, delay: i64) -> Result<()> {
-        let phase = if result.success { "complete" } else { "error" };
+        let phase = if !watch.enabled {
+            "paused"
+        } else if result.success {
+            "complete"
+        } else {
+            "error"
+        };
         let (songs, albums) = result.counts.unzip();
         self.0
             .call(move |db| {
                 db.execute(
-                    "UPDATE watches SET status=?, phase=?, next_scan=?, source_name=coalesce(?, source_name),
-                        baseline=coalesce(?, baseline), synced_songs=coalesce(?, synced_songs),
-                        synced_albums=coalesce(?, synced_albums)
+                    "UPDATE watches SET status=?, phase=?, next_scan=CASE WHEN ? THEN next_scan ELSE ? END,
+                        source_name=coalesce(?, source_name), baseline=coalesce(?, baseline),
+                        artwork=coalesce(?, artwork),
+                        total_songs=coalesce(?, total_songs), total_albums=coalesce(?, total_albums)
                  WHERE id=? AND revision=? AND phase='running'",
                     params![
                         result.status,
                         phase,
+                        watch.enabled && watch.count_only,
                         now().saturating_add(delay),
                         result.source_name,
                         result.baseline,
+                        result.artwork,
                         songs,
                         albums,
                         watch.id,
@@ -332,6 +398,83 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refreshes_missing_totals_without_rescheduling_downloads() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let store = Store::open(data.path()).await?;
+        store
+            .save(
+                None,
+                "Artist".into(),
+                "https://music.youtube.com/@Chenomio".into(),
+                true,
+                false,
+            )
+            .await?;
+        let first = store.claim().await?.context("watch to scan")?;
+        assert!(!first.count_only);
+        store
+            .finish(
+                first,
+                ScanResult {
+                    status: "Previous download result".into(),
+                    success: true,
+                    source_name: None,
+                    artwork: None,
+                    baseline: None,
+                    counts: None,
+                },
+                3600,
+            )
+            .await?;
+        let scheduled: i64 = store
+            .0
+            .call(|db| {
+                db.query_row("SELECT next_scan FROM watches WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await?;
+
+        let count = store.claim().await?.context("catalog totals refresh")?;
+        assert!(count.count_only);
+        store
+            .catalog_complete(&count, std::collections::HashSet::new())
+            .await?;
+        assert_eq!(store.watch(1).await?.unwrap().phase, "running");
+        store
+            .finish(
+                count,
+                ScanResult {
+                    status: "Previous download result".into(),
+                    success: true,
+                    source_name: None,
+                    artwork: None,
+                    baseline: None,
+                    counts: Some((10, 10)),
+                },
+                60,
+            )
+            .await?;
+        let watch = store.watch(1).await?.unwrap();
+        assert_eq!(
+            (watch.total_songs, watch.total_albums),
+            (Some(10), Some(10))
+        );
+        assert_eq!(watch.phase, "complete");
+        assert_eq!(
+            store
+                .0
+                .call(|db| db
+                    .query_row("SELECT next_scan FROM watches WHERE id=1", [], |row| row
+                        .get::<_, i64>(0)))
+                .await?,
+            scheduled
+        );
+        assert!(store.claim().await?.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn imports_the_legacy_watchlist_once_and_ignores_stale_results() -> Result<()> {
@@ -361,6 +504,7 @@ mod tests {
                     status: "Stale result".into(),
                     success: true,
                     source_name: None,
+                    artwork: None,
                     baseline: Some("stale".into()),
                     counts: Some((8, 1)),
                 },
@@ -372,7 +516,7 @@ mod tests {
         assert_eq!(watches[0].status, "Paused");
         assert_eq!(watches[0].label, "Updated");
         assert!(watches[0].baseline.is_none());
-        assert_eq!(watches[0].synced_songs, 0);
+        assert_eq!(watches[0].total_songs, None);
         Ok(())
     }
 }
