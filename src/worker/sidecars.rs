@@ -7,7 +7,7 @@ use crate::catalog::{Album, Catalog, Credit, Lyrics, Track};
 
 use super::library::{Library, normalize};
 
-const TIMED_LYRICS_EXTENSIONS: &[&str] = &["ttml", "yaml", "yml", "elrc", "lrc", "srt"];
+pub(super) const TIMED_LYRICS_EXTENSIONS: &[&str] = &["ttml", "yaml", "yml", "elrc", "lrc", "srt"];
 
 fn publish(source: &Path, destination: &Path) -> Result<()> {
     match fs::hard_link(source, destination) {

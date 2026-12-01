@@ -154,6 +154,42 @@ impl Store {
         Ok(())
     }
 
+    pub async fn relocate(&self, old: &Path, new: &Path) -> Result<()> {
+        let (Some(old), Some(new)) = (old.to_str(), new.to_str()) else {
+            return Ok(());
+        };
+        let (old, new) = (old.to_owned(), new.to_owned());
+        self.0
+            .call(move |db| {
+                db.execute(
+                    "UPDATE installed_tracks SET path=?2 WHERE path=?1",
+                    params![old, new],
+                )
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn metadata_for_path(&self, path: &Path) -> Result<Option<DownloadTrack>> {
+        let Some(path) = path.to_str().map(str::to_owned) else {
+            return Ok(None);
+        };
+        let payload: Option<String> =
+            self.0
+                .call(move |db| {
+                    db.query_row(
+                "SELECT t.payload FROM installed_tracks i JOIN watch_tracks t USING(track_key)
+                 WHERE i.path=? ORDER BY t.id LIMIT 1",
+                [path],
+                |row| row.get(0),
+            ).optional()
+                })
+                .await?;
+        Ok(payload
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?)
+    }
+
     pub async fn installed_before(&self, key: &str) -> Result<bool> {
         let key = key.to_owned();
         Ok(self

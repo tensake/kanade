@@ -40,9 +40,12 @@ async fn main() -> Result<()> {
         store.download_settings().await?,
     )?;
     let wake = Arc::new(Notify::new());
+    let doctor = worker::doctor::Doctor::default();
     let app = App {
         store: store.clone(),
         wake: wake.clone(),
+        music_root: library.root.clone(),
+        doctor: doctor.clone(),
     };
     let listener = TcpListener::bind(setting("LISTEN_ADDR", "0.0.0.0:8080")).await?;
     let mut worker = tokio::spawn(worker::run(
@@ -50,6 +53,7 @@ async fn main() -> Result<()> {
         wake,
         catalog::Catalog::new()?,
         library,
+        doctor,
         interval,
     ));
     let server = axum::serve(listener, web::router(app)).with_graceful_shutdown(shutdown());

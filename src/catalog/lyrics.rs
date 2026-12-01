@@ -685,7 +685,9 @@ impl Catalog {
                 None
             }
         };
-        if let Some(lyrics) = record("YouTube Music", self.video_lyrics(&track.video).await) {
+        if !track.video.is_empty()
+            && let Some(lyrics) = record("YouTube Music", self.video_lyrics(&track.video).await)
+        {
             return Ok(Some(lyrics));
         }
         if let Some(lyrics) = record("LRCLIB", self.lrclib_lyrics(&song).await) {
@@ -697,10 +699,12 @@ impl Catalog {
         if let Some(lyrics) = record("Kugou", self.kugou_lyrics(&song).await) {
             return Ok(Some(lyrics));
         }
-        if let Some(lyrics) = record(
-            "YouTube captions",
-            captions::lyrics(&track.video, &track.title, song.duration).await,
-        ) {
+        if !track.video.is_empty()
+            && let Some(lyrics) = record(
+                "YouTube captions",
+                captions::lyrics(&track.video, &track.title, song.duration).await,
+            )
+        {
             return Ok(Some(lyrics));
         }
         match (best_plain, first_error) {

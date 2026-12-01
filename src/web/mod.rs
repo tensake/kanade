@@ -1,6 +1,7 @@
+mod doctor;
 mod watch;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use aikyatchi::{
     Badge, Button, ButtonType, ButtonVariant, Checkbox, EmptyState, Field, Link, NavItem, NavList,
@@ -27,6 +28,8 @@ use crate::{
 pub struct App {
     pub store: Store,
     pub wake: Arc<Notify>,
+    pub music_root: PathBuf,
+    pub doctor: crate::worker::doctor::Doctor,
 }
 
 #[derive(Deserialize)]
@@ -72,7 +75,11 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
 
 pub fn router(state: App) -> Router {
     Router::new()
-        .route("/", get(dashboard))
+        .route("/", get(doctor::library))
+        .route("/library/overview", get(doctor::overview))
+        .route("/library/doctor", get(doctor::status).post(doctor::analyze))
+        .route("/library/doctor/optimize", post(doctor::optimize))
+        .route("/watches", get(dashboard))
         .route("/watch-status", get(watch_status))
         .route("/watches/{id}", get(watch::detail))
         .route("/watches/{id}/tracks", get(watch::statuses))
@@ -174,7 +181,8 @@ fn page(
     content: impl IntoView + 'static,
 ) -> Html<String> {
     let nav = vec![
-        NavItem::new("watches", "Watchlist", "/"),
+        NavItem::new("library", "Library", "/"),
+        NavItem::new("watches", "Watchlist", "/watches"),
         NavItem::new("settings", "Settings", "/settings"),
     ];
     let document = view! {
@@ -271,7 +279,7 @@ fn EditFields(watch: Watch, in_dialog: bool) -> impl IntoView {
                         <Button kind=ButtonType::Submit variant=ButtonVariant::Ghost icon=icon(CLOSE)>"Cancel"</Button>
                     </form> }.into_any()
                 } else {
-                    view! { <Link href="/".to_owned()>"Cancel"</Link> }.into_any()
+                    view! { <Link href="/watches".to_owned()>"Cancel"</Link> }.into_any()
                 }}
                 <Button kind=ButtonType::Submit attr:form=form_id icon=icon(SAVE)>"Save changes"</Button>
             </div>
@@ -395,7 +403,9 @@ async fn dashboard(
     let has_more = watches.len() > PAGE_SIZE as usize;
     watches.truncate(PAGE_SIZE as usize);
     let next = if has_more {
-        watches.last().map(|watch| format!("/?after={}", watch.id))
+        watches
+            .last()
+            .map(|watch| format!("/watches?after={}", watch.id))
     } else {
         None
     };
@@ -427,7 +437,7 @@ async fn dashboard(
                     <div class="watch-rows" data-watch-list=paging.after.max(0).to_string()>{entries}</div>
                     {(paging.after > 0 || next.is_some()).then(|| view! {
                         <nav class="ak-cluster watch-pagination" aria-label="Watchlist pages">
-                            {(paging.after > 0).then(|| view! { <Link href="/".to_owned()>"First page"</Link> })}
+                            {(paging.after > 0).then(|| view! { <Link href="/watches".to_owned()>"First page"</Link> })}
                             {next.map(|url| view! { <Link href=url>"Next page"</Link> })}
                         </nav>
                     })}
@@ -698,7 +708,7 @@ async fn save_watch(
     {
         Ok(true) => {
             app.wake.notify_one();
-            Redirect::to("/").into_response()
+            Redirect::to("/watches").into_response()
         }
         Ok(false) => message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
         Err(error) => internal_error(error, theme),
@@ -711,7 +721,7 @@ async fn remove_watch(State(app): State<App>, Path(id): Path<i64>, headers: Head
     }
     let theme = theme(&headers);
     match app.store.remove(id).await {
-        Ok(true) => Redirect::to("/").into_response(),
+        Ok(true) => Redirect::to("/watches").into_response(),
         Ok(false) => message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
         Err(error) => internal_error(error, theme),
     }
@@ -739,7 +749,7 @@ fn message(status: StatusCode, theme: ThemeId, reason: &'static str) -> Response
                         <Section title="Request problem" flush=true>
                             <div class="ak-stack">
                                 <Notice tone=Tone::Danger announce=true>{reason}</Notice>
-                                <Link href="/".to_owned()>"Return to the watchlist"</Link>
+                                <Link href="/watches".to_owned()>"Return to the watchlist"</Link>
                             </div>
                         </Section>
                     </main>

@@ -137,3 +137,216 @@ if (trackList) {
     setInterval(refreshTracks, 3000);
     document.addEventListener("visibilitychange", refreshTracks);
 }
+
+const library = document.querySelector("[data-library-doctor]");
+if (library) {
+    const element = name => library.querySelector(`[data-${name}]`);
+    const stats = element("library-stats");
+    const note = element("library-note");
+    const config = element("doctor-config");
+    const fields = config.querySelector("fieldset");
+    const confirm = element("doctor-confirm");
+    const alert = element("doctor-error");
+    const job = element("doctor-job");
+    const progress = element("doctor-progress");
+    const bar = progress.querySelector("progress");
+    const fill = progress.querySelector(".ak-progress-fill");
+    const formatNumber = new Intl.NumberFormat();
+    const n = value => formatNumber.format(value);
+    const phaseLabels = {
+        queued_analysis: "Waiting to analyze the library",
+        analyzing: "Analyzing library",
+        review: "Review analysis",
+        queued_optimization: "Waiting to optimize the library",
+        optimizing: "Optimizing library",
+        complete: "Doctor finished",
+        failed: "Doctor stopped",
+    };
+    const active = new Set(["queued_analysis", "analyzing", "queued_optimization", "optimizing"]);
+    const labels = {
+        moves: "to move",
+        conversions: "to convert",
+        covers: "cover lookups",
+        lyrics: "lyric lookups",
+        duplicates: "duplicates to quarantine",
+    };
+    let state;
+    let submitting = false;
+    let timer;
+    let revision = 0;
+    let editedPlan;
+
+    function showError(message) {
+        alert.querySelector("span").textContent = message;
+        alert.hidden = !message;
+    }
+
+    function updateFields() {
+        const allowed = !["flac", "keep"].includes(config.elements.format.value);
+        const bitrate = config.elements.bitrate;
+        bitrate.disabled = !allowed;
+        if (!allowed) bitrate.value = "";
+        config.elements.layout.disabled = !config.elements.sort.checked;
+    }
+
+    async function loadOverview() {
+        stats.setAttribute("aria-busy", "true");
+        try {
+            const response = await fetch("/library/overview", { signal: AbortSignal.timeout(60000) });
+            if (!response.ok) throw new Error("Could not read library totals.");
+            const totals = await response.json();
+            for (const count of stats.querySelectorAll("[data-library-count]")) {
+                count.textContent = n(totals[count.dataset.libraryCount]);
+            }
+            note.textContent = totals.unreadable ? `${n(totals.unreadable)} files or folders could not be read.` : "";
+        } catch {
+            note.textContent = "Could not load library totals. Reload the page to retry.";
+        } finally {
+            note.hidden = !note.textContent;
+            stats.setAttribute("aria-busy", "false");
+        }
+    }
+
+    function render(next) {
+        const phaseChanged = state?.phase !== next.phase || state?.id !== next.id;
+        state = next;
+        fields.disabled = submitting || active.has(next.phase);
+        const stale = editedPlan === next.id && next.phase === "review";
+        element("doctor-stale").hidden = !stale;
+        confirm.hidden = next.phase !== "review" || stale;
+        confirm.querySelector("button").disabled = submitting;
+        job.hidden = next.phase === "idle";
+        if (job.hidden) return;
+
+        if (phaseChanged) element("doctor-phase").textContent = phaseLabels[next.phase];
+        const analyzing = ["queued_analysis", "analyzing"].includes(next.phase);
+        progress.hidden = !active.has(next.phase);
+        if (!progress.hidden) {
+            const total = analyzing ? next.songs : next.planned;
+            const count = analyzing ? next.analyzed : next.processed;
+            bar.max = Math.max(1, total);
+            if (total) bar.value = count;
+            else bar.removeAttribute("value");
+            bar.setAttribute("aria-label", analyzing ? "Analysis progress" : "Optimization progress");
+            if (!total) fill.style.removeProperty("--ak-progress-value");
+            else fill.style.setProperty("--ak-progress-value", `${count / total * 100}%`);
+            progress.classList.toggle("doctor-indeterminate", !total);
+            element("doctor-progress-caption").textContent = total ?
+                `${n(count)} of ${n(total)} songs ${analyzing ? "analyzed" : "processed"}` :
+                (next.phase.startsWith("queued") ? "Waiting for the music worker…" : "Finding songs…");
+        }
+
+        const summary = element("doctor-summary");
+        summary.hidden = analyzing || next.phase === "failed";
+        if (!summary.hidden) {
+            for (const count of summary.querySelectorAll("[data-doctor-count]")) {
+                count.textContent = n(next[count.dataset.doctorCount]);
+            }
+        }
+        const breakdown = element("doctor-breakdown");
+        breakdown.textContent = Object.entries(labels).filter(([key]) => next[key])
+            .map(([key, label]) => `${n(next[key])} ${label}`).join(" · ");
+        breakdown.hidden = summary.hidden || !breakdown.textContent;
+        element("doctor-quarantine").hidden = !next.duplicates;
+        const missing = element("doctor-missing");
+        missing.hidden = summary.hidden || !next.missing_tags;
+        missing.textContent = `${n(next.missing_tags)} ${next.missing_tags === 1 ? "song lacks" : "songs lack"} metadata needed for some selected repairs.`;
+
+        const result = element("doctor-result");
+        result.hidden = next.phase !== "complete";
+        if (phaseChanged && !result.hidden) {
+            result.textContent = next.planned ?
+                `${n(next.processed)} processed · ${n(next.changed)} changed${next.unresolved ? ` · ${n(next.unresolved)} still missing artwork or lyrics` : ""}` :
+                "No changes are ready to apply.";
+            if (next.changed) void loadOverview();
+        }
+        element("doctor-issues").hidden = !next.errors;
+        if (next.errors) {
+            element("doctor-issue-count").textContent = `${n(next.errors)} ${next.errors === 1 ? "issue" : "issues"}`;
+            const list = element("doctor-messages");
+            if (list.dataset.count !== String(next.errors)) {
+                list.replaceChildren(...next.messages.map(message => {
+                    const item = document.createElement("li");
+                    item.textContent = message;
+                    return item;
+                }));
+                list.dataset.count = next.errors;
+            }
+        }
+    }
+
+    function schedule(delay) {
+        clearTimeout(timer);
+        timer = setTimeout(refresh, delay);
+    }
+
+    async function refresh() {
+        if (submitting || document.hidden) return;
+        const requestedRevision = revision;
+        try {
+            const response = await fetch("/library/doctor", { signal: AbortSignal.timeout(5000) });
+            if (!response.ok) throw new Error("Could not load Doctor status.");
+            const status = await response.json();
+            if (!submitting && revision === requestedRevision) {
+                if (!state) showError("");
+                render(status);
+            }
+        } catch {
+            if (!state) showError("Could not load Doctor status. Retrying…");
+        } finally {
+            schedule(active.has(state?.phase) ? 600 : 2500);
+        }
+    }
+
+    async function submit(url, data) {
+        submitting = true;
+        revision++;
+        if (state) render(state);
+        showError("");
+        try {
+            const response = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(data),
+                signal: AbortSignal.timeout(10000),
+            });
+            if (!response.ok) throw new Error(await response.text());
+            render(await response.json());
+        } catch (error) {
+            showError(error.message || "Could not start Doctor.");
+        } finally {
+            submitting = false;
+            if (state) render(state);
+            schedule(100);
+        }
+    }
+
+    config.addEventListener("input", () => {
+        if (state?.phase === "review") {
+            editedPlan = state.id;
+            render(state);
+        }
+        updateFields();
+    });
+    config.addEventListener("submit", event => {
+        event.preventDefault();
+        const data = new FormData(config);
+        void submit("/library/doctor", {
+            format: data.get("format"),
+            bitrate: data.get("bitrate") || "",
+            layout: data.get("layout") || "",
+            sort: data.has("sort"),
+            cover: data.has("cover"),
+            lyrics: data.has("lyrics"),
+            deduplicate: data.has("deduplicate"),
+        });
+    });
+    confirm.addEventListener("submit", event => {
+        event.preventDefault();
+        if (state?.phase === "review" && editedPlan !== state.id) void submit("/library/doctor/optimize", { id: state.id });
+    });
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) schedule(0); });
+    updateFields();
+    void loadOverview();
+    void refresh();
+}

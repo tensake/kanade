@@ -211,6 +211,10 @@ impl Store {
                  WHERE phase='running'",
                 [],
             )?;
+            if version < 8 {
+                tx.execute_batch("CREATE INDEX installed_tracks_path ON installed_tracks(path);")?;
+                tx.pragma_update(None, "user_version", 8)?;
+            }
             tx.commit()?;
             Ok(())
         })

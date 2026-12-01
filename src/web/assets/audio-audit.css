@@ -193,3 +193,34 @@ body { margin: 0; }
     .track-download .ak-button { inline-size: 2.75rem; padding-inline: 0; justify-content: center; }
     .track-download .ak-button > span:not(.ak-button-icon) { display: none; }
 }
+
+.library-stats, .doctor-summary {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: clamp(.4rem, 2vw, 1rem);
+    margin: 0;
+}
+.library-stats > div {
+    padding: clamp(.65rem, 2vw, 1.3rem);
+    border-radius: var(--ak-radius);
+    background: var(--ak-surface);
+}
+.library-stats dt, .doctor-summary dt, .doctor-muted { color: var(--ak-muted); font-size: .875rem; }
+.library-stats dd, .doctor-summary dd { margin: .1rem 0 0; font-weight: 700; font-variant-numeric: tabular-nums; }
+.library-stats dd { font-size: clamp(1.35rem, 4vw, 2.5rem); }
+.doctor-section { margin-block-start: 1.5rem; }
+.doctor-intro { margin-block: 0 1rem; color: var(--ak-muted); }
+.doctor-fields { border: 0; padding: 0; margin: 0; min-inline-size: 0; display: grid; gap: 1rem; }
+.doctor-formats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; align-items: start; }
+.doctor-options { display: flex; flex-wrap: wrap; gap: 0 1rem; }
+.doctor-job { border-top: 1px solid var(--ak-border); padding-block-start: 1rem; margin-block-start: 1.25rem; overflow-wrap: anywhere; }
+.doctor-job h3, .doctor-job p { margin: 0; }
+.doctor-job [data-doctor-progress-caption], .doctor-job [data-doctor-quarantine] { margin-block: .5rem; }
+.doctor-job ul { margin-block: .5rem 0; padding-inline-start: 1.25rem; }
+.doctor-section [data-doctor-error] { margin-block-start: .75rem; }
+.doctor-indeterminate .ak-progress-fill { --ak-progress-value: 30%; animation: doctor-progress 1.25s ease-in-out infinite alternate; }
+@keyframes doctor-progress { from { transform: translateX(0); } to { transform: translateX(230%); } }
+@media (prefers-reduced-motion: reduce) { .doctor-indeterminate .ak-progress-fill { animation: none; } }
+@media (max-width: 38rem) { .doctor-formats { grid-template-columns: 1fr; } }
+
+[data-library-doctor] [hidden] { display: none; }

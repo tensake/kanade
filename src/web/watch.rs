@@ -108,7 +108,7 @@ pub(super) async fn detail(
         }).collect_view();
         page(theme, "Watch details", "watches", view! {
             <main class="app-main watch-detail">
-                <Link href="/".to_owned()>"All watches"</Link>
+                <Link href="/watches".to_owned()>"All watches"</Link>
                 <header class="watch-hero" data-kind=kind>
                     {artwork.map(|url| view! {
                         <img class="watch-hero-image" src=url alt="" width="1200" height="600"

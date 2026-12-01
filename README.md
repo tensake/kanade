@@ -12,6 +12,14 @@ AUDIO_AUDIT_GITHUB_TOKEN="$(gh auth token)" docker compose up -d --build
 
 Open [Audio Audit](http://localhost:8080). Set `MUSIC_HOST_DIR` to your Navidrome library or use the default `./music`.
 
+## Library Doctor
+
+**Library** opens by default and counts the songs, tagged albums, and tagged artists in your music directory. Configure **Library Doctor**, choose **Analyze library**, then review how many songs and albums would change. **Optimize library** applies the reviewed plan and shows progress.
+
+Doctor defaults to MP3 with automatic bitrate, the layout from **Settings → Downloads**, cover repair, and missing lyric lookup. Choose a bitrate for MP3, M4A, or Opus, or select FLAC or **Keep original format**. Doctor uses tags to sort songs and only replaces artwork with a larger image. It preserves existing lyrics and moves lyric sidecars with the audio.
+
+Deduplication is off by default. When enabled, Doctor compares decoded audio and matching title and album tags. It moves extra copies into `.audio-audit-doctor-duplicates` inside the music directory, where you can recover them. A library file that has changed since analysis needs a fresh analysis.
+
 ## Use
 
 - Add a YouTube Music artist or official album link. **Only download new songs** records the existing catalog on the first successful scan and downloads later additions.

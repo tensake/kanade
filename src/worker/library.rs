@@ -22,8 +22,43 @@ use crate::{
 };
 
 const AUDIO: &[&str] = &[
-    "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "aif", "aiff", "mp4", "wma",
+    "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "aif", "aiff", "mp4", "wma",
 ];
+pub(super) fn audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| AUDIO.iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
+}
+
+pub(super) fn library_entries(
+    root: &Path,
+) -> walkdir::FilterEntry<walkdir::IntoIter, impl FnMut(&walkdir::DirEntry) -> bool> {
+    WalkDir::new(root).into_iter().filter_entry(|entry| {
+        entry.depth() == 0
+            || !(entry.file_type().is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".audio-audit-"))
+    })
+}
+
+pub(super) fn music_directory(root: &Path, dir: &Path) -> Result<()> {
+    let mut current = root.to_owned();
+    for part in dir.strip_prefix(root)?.components() {
+        current.push(part);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        if !fs::symlink_metadata(&current)?.is_dir() {
+            bail!("Invalid or symlinked music directory {}", current.display());
+        }
+    }
+    Ok(())
+}
+
 type Key = (String, String, String);
 
 pub(super) fn normalize(value: &str) -> String {
@@ -81,21 +116,10 @@ impl LibraryIndex {
         self.ambiguous.clear();
         self.stems.clear();
         let mut files = HashMap::new();
-        for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
-            !(entry.file_type().is_dir()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".audio-audit-"))
-        }) {
+        for entry in library_entries(&root) {
             let entry = entry.context("Walk the music library")?;
             let path = entry.path();
-            if !entry.file_type().is_file()
-                || !path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| AUDIO.iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
-            {
+            if !entry.file_type().is_file() || !audio_path(path) {
                 continue;
             }
             self.stems
@@ -272,19 +296,7 @@ impl Library {
         number: u32,
     ) -> Result<bool> {
         let parent = dest.parent().context("Missing music destination")?;
-        let relative = parent.strip_prefix(&self.root)?;
-        let mut dir = self.root.clone();
-        for part in relative {
-            dir.push(part);
-            match fs::create_dir(&dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-            if !fs::symlink_metadata(&dir)?.is_dir() {
-                bail!("Invalid or symlinked music directory {}", dir.display());
-            }
-        }
+        music_directory(&self.root, parent)?;
         let temp = tempfile::Builder::new()
             .prefix(".audio-audit-")
             .tempdir_in(parent)?;

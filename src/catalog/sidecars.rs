@@ -83,3 +83,77 @@ impl Catalog {
         Ok(result)
     }
 }
+
+impl Catalog {
+    pub async fn doctor_watch_cover(&self, url: &Url) -> Result<Vec<u8>> {
+        if url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some("yt3.googleusercontent.com" | "lh3.googleusercontent.com")
+            )
+            && let Some((path, size)) = url.path().rsplit_once('=')
+            && size.starts_with('w')
+        {
+            let mut larger = url.clone();
+            larger.set_path(&format!("{path}=w1200-h1200-l90-rj"));
+            if let Ok(cover) = self.cover_bytes(&larger).await {
+                return Ok(cover);
+            }
+        }
+        self.cover_bytes(url).await
+    }
+
+    /// Look up an album by both credits. Never use the first text-search hit blindly.
+    pub async fn doctor_cover(&self, artist: &str, album: &str) -> Result<Option<Vec<u8>>> {
+        fn identity(value: &str) -> String {
+            value
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        }
+        let response: Value = self
+            .http
+            .get("https://itunes.apple.com/search")
+            .query(&[
+                ("term", &format!("{artist} {album}")[..]),
+                ("entity", "album"),
+                ("limit", "25"),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let Some(results) = response["results"].as_array() else {
+            return Ok(None);
+        };
+        let artist = identity(artist);
+        let album = identity(album);
+        for hit in results {
+            if !hit["artistName"]
+                .as_str()
+                .is_some_and(|name| identity(name) == artist)
+                || !hit["collectionName"]
+                    .as_str()
+                    .is_some_and(|name| identity(name) == album)
+            {
+                continue;
+            }
+            let Some(url) = hit["artworkUrl100"]
+                .as_str()
+                .and_then(|url| Url::parse(&url.replace("/100x100bb", "/1200x1200bb")).ok())
+                .filter(|url| {
+                    url.scheme() == "https"
+                        && url
+                            .host_str()
+                            .is_some_and(|host| host.ends_with(".mzstatic.com"))
+                })
+            else {
+                continue;
+            };
+            return self.cover_bytes(&url).await.map(Some);
+        }
+        Ok(None)
+    }
+}

@@ -1,3 +1,4 @@
+pub(crate) mod doctor;
 mod library;
 mod sidecars;
 
@@ -378,10 +379,14 @@ pub async fn run(
     wake: std::sync::Arc<Notify>,
     mut catalog: Catalog,
     mut library: Library,
+    doctor: doctor::Doctor,
     interval: i64,
 ) {
     let mut index = LibraryIndex::default();
     loop {
+        if doctor.run_next(&library, &mut catalog, &store).await {
+            continue;
+        }
         match store.claim_track().await {
             Ok(Some((id, key, payload))) => {
                 let error = download_requested(
