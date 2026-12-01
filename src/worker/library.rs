@@ -194,6 +194,22 @@ impl LibraryIndex {
         }
         path
     }
+
+    pub fn sidecar_file(
+        &self,
+        dest: &Path,
+        album: &Album,
+        track: &Track,
+        artists: &[Credit],
+    ) -> Option<&Path> {
+        self.matched_file(album, track, artists).or_else(|| {
+            let path = self.stems.get(&dest.with_extension(""))?;
+            self.files
+                .get(path)
+                .is_none_or(|cached| cached.identities.is_empty())
+                .then_some(path.as_path())
+        })
+    }
 }
 
 pub struct Library {

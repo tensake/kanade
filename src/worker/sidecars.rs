@@ -3,11 +3,11 @@ use std::{fs, io::ErrorKind, path::Path, time::Duration};
 use anyhow::{Context, Result, bail};
 use tokio::{process::Command, time::timeout};
 
-use crate::catalog::{Album, Catalog, Credit, Track};
+use crate::catalog::{Album, Catalog, Credit, Lyrics, Track};
 
 use super::library::{Library, normalize};
 
-const LYRICS_EXTENSIONS: &[&str] = &["ttml", "yaml", "yml", "elrc", "lrc", "srt", "txt"];
+const TIMED_LYRICS_EXTENSIONS: &[&str] = &["ttml", "yaml", "yml", "elrc", "lrc", "srt"];
 
 fn publish(source: &Path, destination: &Path) -> Result<()> {
     match fs::hard_link(source, destination) {
@@ -153,23 +153,37 @@ async fn download_lyrics(
     audio: &Path,
     folder: &Path,
 ) -> Result<()> {
-    for extension in LYRICS_EXTENSIONS {
-        match fs::symlink_metadata(audio.with_extension(extension)) {
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    for extension in TIMED_LYRICS_EXTENSIONS {
+        if sidecar_exists(&audio.with_extension(extension))? {
+            return Ok(());
         }
     }
     let Some(lyrics) = catalog.lyrics(album, track, artists).await? else {
         return Ok(());
     };
+    write_lyrics(audio, folder, &lyrics)
+}
+
+fn sidecar_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_lyrics(audio: &Path, folder: &Path, lyrics: &Lyrics) -> Result<()> {
     let (extension, content) = lyrics.file();
+    let destination = audio.with_extension(extension);
+    if sidecar_exists(&destination)? {
+        return Ok(());
+    }
     let temp = tempfile::Builder::new()
         .prefix(".audio-audit-")
         .tempdir_in(folder)?;
     let pending = temp.path().join("lyrics");
     fs::write(&pending, content)?;
-    publish(&pending, &audio.with_extension(extension))
+    publish(&pending, &destination)
 }
 
 #[cfg(test)]
@@ -186,6 +200,26 @@ mod tests {
         assert!(has_cover(directory.path())?);
         publish(&pending, &cover)?;
         assert_eq!(fs::read(&cover)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_synced_lyrics_alongside_existing_plain_text() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path();
+        let audio = folder.join("track.mp3");
+        let plain = audio.with_extension("txt");
+        let synced = audio.with_extension("lrc");
+        fs::write(&plain, "Existing text")?;
+        write_lyrics(&audio, folder, &Lyrics::Plain("Other text".into()))?;
+        write_lyrics(&audio, folder, &Lyrics::Timed("[00:01.50]Line".into()))?;
+        write_lyrics(
+            &audio,
+            folder,
+            &Lyrics::Timed("[00:09.00]Other line".into()),
+        )?;
+        assert_eq!(fs::read_to_string(&plain)?, "Existing text");
+        assert_eq!(fs::read_to_string(&synced)?, "[00:01.50]Line");
         Ok(())
     }
 }

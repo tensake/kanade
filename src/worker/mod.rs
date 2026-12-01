@@ -227,7 +227,7 @@ async fn scan(
                     .await?;
                 if !read_only
                     && (library.settings.sidecars.cover || library.settings.sidecars.lyrics)
-                    && let Some(audio) = index.matched_file(&album, track, &artists)
+                    && let Some(audio) = index.sidecar_file(&dest, &album, track, &artists)
                 {
                     library
                         .save_sidecars(
@@ -346,7 +346,7 @@ async fn download_requested(
         store
             .remember_install(key, index.existing_file(&dest, &album, &track, &artists))
             .await?;
-        if let Some(audio) = index.matched_file(&album, &track, &artists) {
+        if let Some(audio) = index.sidecar_file(&dest, &album, &track, &artists) {
             library
                 .save_sidecars(
                     catalog,

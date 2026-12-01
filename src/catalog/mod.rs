@@ -16,8 +16,11 @@ use ytmusicapi::{
     },
 };
 
+mod lyrics;
 mod sidecars;
 pub(crate) mod source;
+
+pub(crate) use lyrics::Lyrics;
 
 use source::Source;
 
