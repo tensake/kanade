@@ -1,4 +1,4 @@
-use crate::store::WatchTrack;
+use crate::store::{AUTOMATIC_DOWNLOADING, AUTOMATIC_QUEUED, WatchTrack};
 
 use super::*;
 
@@ -13,13 +13,10 @@ struct TrackStatus {
 
 impl TrackStatus {
     fn new(track: &WatchTrack) -> (Self, Tone) {
-        let installed = track
-            .path
-            .as_ref()
-            .is_some_and(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()));
+        let installed = track.installed();
         let (label, tone, name) = match (track.job, installed, track.available, track.previous) {
-            (2, _, _, _) => ("Downloading", Tone::Info, "info"),
-            (1, _, _, _) => ("Queued", Tone::Info, "info"),
+            (2 | AUTOMATIC_DOWNLOADING, _, _, _) => ("Downloading", Tone::Info, "info"),
+            (1 | AUTOMATIC_QUEUED, _, _, _) => ("Queued", Tone::Info, "info"),
             (_, true, _, _) => ("Installed", Tone::Success, "success"),
             (_, _, false, _) => ("Unavailable", Tone::Neutral, "neutral"),
             (_, _, _, true) => ("Missing", Tone::Warning, "warning"),
@@ -71,14 +68,14 @@ pub(super) async fn detail(
         Ok(tracks) => tracks,
         Err(error) => return internal_error(error, theme),
     };
-
     Owner::new().with(|| {
         let name = watch_name(&watch);
         let source = Source::parse(&watch.url).ok();
-        let artist = matches!(&source, Some(Source::Artist(_) | Source::Handle(_)));
-        let kind = if artist { "Artist" } else { "Album" };
+        let kind = source.as_ref().map_or("Album", |source| watch_kind(Some(source)));
+        let artist = kind == "Artist";
         let artwork = watch.artwork.or_else(|| tracks.iter().find_map(|(track, _, _)| track.cover.clone()));
         let empty = tracks.is_empty();
+        let can_download = tracks.iter().any(|(_, status, _)| status.downloadable);
         let rows = tracks.into_iter().map(|(track, status, tone)| {
             let track_id = track.id;
             let title = track.title;
@@ -120,6 +117,16 @@ pub(super) async fn detail(
                         {source.map(|source| view! {
                             <Link href=source.url() class="watch-source">"Open in YouTube Music"{icon(LINK_OUT).run()}</Link>
                         })}
+                        <div class="watch-hero-actions">
+                            <form method="get" action="/doctor">
+                                <input type="hidden" name="scope" value=id.to_string() />
+                                <Button kind=ButtonType::Submit icon=icon(DOCTOR)>"Run Doctor"</Button>
+                            </form>
+                            <form method="post" action=format!("/watches/{id}/tracks/download")>
+                                <Button kind=ButtonType::Submit disabled=!can_download class="watch-download-all"
+                                    icon=icon(DOWNLOAD)>"Download All"</Button>
+                            </form>
+                        </div>
                     </div>
                 </header>
                 <Section title="Songs" flush=true>
@@ -136,6 +143,30 @@ pub(super) async fn detail(
             </main>
         }).into_response()
     })
+}
+
+pub(super) async fn download_all(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    let theme = theme(&headers);
+    if !same_site(&headers) {
+        return message(
+            StatusCode::FORBIDDEN,
+            theme,
+            "Submit the download from the watch page.",
+        );
+    }
+    match app.store.queue_watch_tracks(id).await {
+        Ok(count) => {
+            if count > 0 {
+                app.wake.notify_one();
+            }
+            Redirect::to(&format!("/watches/{id}")).into_response()
+        }
+        Err(error) => internal_error(error, theme),
+    }
 }
 
 pub(super) async fn statuses(State(app): State<App>, Path(id): Path<i64>) -> Response {

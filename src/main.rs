@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 mod catalog;
+mod cookies;
 mod settings;
 mod store;
 mod web;
@@ -35,10 +36,12 @@ async fn main() -> Result<()> {
         .context("POLL_SECONDS must be an integer")?
         .max(60);
     let store = store::Store::open(&data).await?;
+    let cookies = cookies::YouTubeCookies::new(&data);
     let library = worker::Library::new(
         PathBuf::from(setting("MUSIC_DIR", "/music")),
         store.download_settings().await?,
-    )?;
+    )?
+    .with_youtube_cookies(cookies.clone());
     let wake = Arc::new(Notify::new());
     let doctor = worker::doctor::Doctor::default();
     let app = App {
@@ -46,6 +49,7 @@ async fn main() -> Result<()> {
         wake: wake.clone(),
         music_root: library.root.clone(),
         doctor: doctor.clone(),
+        cookies,
     };
     let listener = TcpListener::bind(setting("LISTEN_ADDR", "0.0.0.0:8080")).await?;
     let mut worker = tokio::spawn(worker::run(

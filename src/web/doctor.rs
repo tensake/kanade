@@ -1,19 +1,67 @@
-use aikyatchi::{Button, ButtonType, Checkbox, Field, Notice, ProgressBar, Section, Tone};
+use aikyatchi::{
+    Badge, Button, ButtonType, ButtonVariant, Checkbox, EmptyState, Field, Link, Notice,
+    ProgressBar, Section, Tone,
+};
 use axum::{
     Json,
-    extract::State,
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use leptos::prelude::*;
+use leptos::{children::ViewFn, prelude::*};
 use serde::Deserialize;
 
-use crate::{
-    settings::AudioFormat,
-    worker::doctor::{Doctor, Options},
+use crate::{catalog::source::Source, settings::AudioFormat, worker::doctor::Options};
+
+use super::{
+    App, REMOVE, SAVE, icon, internal_error, message, page, same_site, theme, watch_kind,
+    watch_name,
 };
 
-use super::{App, internal_error, page, theme};
+#[component]
+pub(super) fn RunList(#[prop(optional)] show_reviews: bool) -> impl IntoView {
+    view! {
+        <div class="doctor-runs" data-doctor-runs=if show_reviews { "open" } else { "active" } hidden=!show_reviews>
+            <Section title="Doctor runs" flush=true>
+                <div data-doctor-runs-empty="" hidden=true><EmptyState title="No active Doctor runs" /></div>
+                <p class="doctor-muted" data-doctor-runs-message="" role="status" hidden=true></p>
+                <ul class="doctor-run-list" data-doctor-run-list="" role="list"></ul>
+                <template data-doctor-run-template="">
+                    <li class="doctor-run-row">
+                        <div class="doctor-run-detail">
+                            <Link href="/doctor".to_owned() class="doctor-run-link">""</Link>
+                            <div class="doctor-run-status">
+                                <Badge tone=Tone::Info><span data-doctor-run-phase=""></span></Badge>
+                                <span class="doctor-muted" data-doctor-run-count=""></span>
+                            </div>
+                        </div>
+                        <Button variant=ButtonVariant::Ghost class="doctor-run-stop" accessible_label="Stop Doctor run"
+                            icon=ViewFn::from(|| view! {
+                                <span data-stop-icon="">{icon(REMOVE).run()}</span>
+                                <span data-confirm-icon="">{icon(SAVE).run()}</span>
+                            }) />
+                    </li>
+                </template>
+            </Section>
+        </div>
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Selection {
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Scope {
+    watch: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DuplicatePreview {
+    id: u64,
+    watch: Option<i64>,
+}
 
 #[derive(Deserialize)]
 pub(super) struct Configuration {
@@ -31,32 +79,94 @@ pub(super) struct Confirmation {
     id: u64,
 }
 
-pub(super) async fn library(State(app): State<App>, headers: HeaderMap) -> Response {
+pub(super) async fn page_view(
+    State(app): State<App>,
+    Query(selection): Query<Selection>,
+    headers: HeaderMap,
+) -> Response {
     let theme = theme(&headers);
-    let settings = match app.store.download_settings().await {
-        Ok(settings) => settings,
-        Err(error) => return internal_error(error, theme),
+    let (watches, settings) =
+        match tokio::try_join!(app.store.watches(), app.store.download_settings()) {
+            Ok(result) => result,
+            Err(error) => return internal_error(error, theme),
+        };
+    let current = app.doctor.status();
+    let selected = match selection.scope.as_deref() {
+        None => current.watch,
+        Some("all") => None,
+        Some(scope) => match scope.parse::<i64>() {
+            Ok(id)
+                if app.doctor.scoped_status(Some(id)).id != 0
+                    || watches.iter().any(|watch| watch.id == id) =>
+            {
+                Some(id)
+            }
+            _ => return message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
+        },
     };
-    Owner::new().with(|| page(theme, "Library", "library", view! {
-        <main class="app-main" data-library-doctor="">
-            <header class="page-heading"><h1>"Library"</h1></header>
-            <dl class="library-stats" aria-label="Library totals" aria-busy="true" data-library-stats="">
-                <div><dt>"Songs"</dt><dd data-library-count="songs">"—"</dd></div>
-                <div><dt>"Albums"</dt><dd data-library-count="albums">"—"</dd></div>
-                <div><dt>"Artists"</dt><dd data-library-count="artists">"—"</dd></div>
-            </dl>
-            <p class="doctor-muted" data-library-note="" role="status" hidden=true></p>
-            <Section title="Library Doctor" class="doctor-section">
-                <p class="doctor-intro">"Sort your music, repair covers and lyrics, and convert audio. Review the analysis before applying changes."</p>
-                <form data-doctor-config="" class="ak-stack">
+    let removed = selected.filter(|id| !watches.iter().any(|watch| watch.id == *id));
+    let resume = (current.phase.is_open() && current.watch != selected).then(|| {
+        let scope = current
+            .watch
+            .map_or_else(|| "all".to_owned(), |id| id.to_string());
+        format!("/doctor?scope={scope}")
+    });
+    let resume_hidden = resume.is_none();
+    let content = Owner::new().with(|| {
+        let scope = view! {
+            <form class="doctor-scope" method="get" action="/doctor" aria-label="Change Doctor scope">
+                <Field label="Artist or album" hint="Switches the Doctor view immediately." hint_id="doctor-scope-hint">
+                    <select class="ak-input" name="scope" aria-describedby="doctor-scope-hint" data-doctor-scope="">
+                        <option value="all" selected=selected.is_none()>"All"</option>
+                        {watches.into_iter().map(|watch| {
+                            let name = watch_name(&watch);
+                            let kind = watch_kind(Source::parse(&watch.url).ok().as_ref());
+                            view! { <option value=watch.id.to_string() selected=selected == Some(watch.id)>{format!("{name} ({kind})")}</option> }
+                        }).collect_view()}
+                        {removed.map(|id| view! { <option value=id.to_string() selected=selected == Some(id)>"Removed watch"</option> })}
+                    </select>
+                </Field>
+            </form>
+            <div hidden=resume_hidden data-doctor-resume="">
+                <Link href=resume.unwrap_or_else(|| "/doctor".into()) class="doctor-resume">"View latest Doctor run"</Link>
+            </div>
+        };
+        page(theme, "Doctor", "doctor", view! {
+            <main class="app-main">
+                <header class="page-heading"><h1>"Doctor"</h1></header>
+                {panel(settings.layout, selected, removed.is_some() && selected == removed, scope)}
+                <RunList show_reviews=true />
+            </main>
+        })
+    });
+    ([(header::CACHE_CONTROL, "no-store")], content).into_response()
+}
+
+fn panel(
+    layout: String,
+    watch: Option<i64>,
+    removed: bool,
+    scope: impl IntoView + 'static,
+) -> impl IntoView {
+    let scoped = watch.is_some();
+    view! {
+        <div id="doctor-panel" data-library-doctor="" data-doctor-watch=watch.map(|id| id.to_string())>
+            <Section class="doctor-surface doctor-controls" flush=true>
+                {scope}
+                <p class="doctor-intro">{if scoped {
+                    "Sort, repair, or convert the downloaded songs on this watch. Review the analysis before applying changes."
+                } else {
+                    "Sort your music, repair covers and lyrics, and convert audio. Review the analysis before applying changes."
+                }}</p>
+                <form data-doctor-config="" class="ak-stack" aria-label="Doctor options" hidden=removed>
                     <fieldset class="doctor-fields" disabled=true>
                         <div class="doctor-formats">
                             <Field label="Output format">
                                 <select name="format" class="ak-input">
                                     {AudioFormat::ALL.into_iter().map(|format| view! {
-                                        <option value=format.extension() selected=format == AudioFormat::Mp3>{format.label()}</option>
+                                        <option value=format.extension()>{format.label()}</option>
                                     }).collect_view()}
-                                    <option value="keep">"Keep original format"</option>
+                                    <option value="keep" selected=true>"Keep original format"</option>
                                 </select>
                             </Field>
                             <Field label="Target bitrate" hint="Applies to lossy formats. Automatic keeps audio already in the selected format." hint_id="doctor-bitrate-hint">
@@ -71,7 +181,7 @@ pub(super) async fn library(State(app): State<App>, headers: HeaderMap) -> Respo
                         <div class="ak-stack">
                             <Checkbox name="sort" label="Sort files" checked=true />
                             <Field label="Folder layout" hint="Use {artist}, {album}, {song}, or {track} for the track number." hint_id="doctor-layout-hint">
-                                <input name="layout" class="ak-input" aria-describedby="doctor-layout-hint" type="text" spellcheck="false" maxlength="512" value=settings.layout required />
+                                <input name="layout" class="ak-input" aria-describedby="doctor-layout-hint" type="text" spellcheck="false" maxlength="512" value=layout required />
                             </Field>
                         </div>
                         <div class="doctor-options">
@@ -80,70 +190,117 @@ pub(super) async fn library(State(app): State<App>, headers: HeaderMap) -> Respo
                             <Checkbox name="deduplicate" label="Quarantine identical songs" />
                         </div>
                         <div>
-                            <Button kind=ButtonType::Submit>"Analyze library"</Button>
+                            <Button kind=ButtonType::Submit>{if scoped { "Analyze downloaded songs" } else { "Analyze library" }}</Button>
                         </div>
                     </fieldset>
                 </form>
                 <noscript><Notice tone=Tone::Info>"Library Doctor requires JavaScript to show progress and confirm changes."</Notice></noscript>
                 <div data-doctor-error="" role="alert" hidden=true><Notice tone=Tone::Danger><span></span></Notice></div>
-                <div data-doctor-job="" class="doctor-job ak-stack" hidden=true>
-                    <h3 data-doctor-phase="" aria-live="polite"></h3>
-                    <div data-doctor-progress="" hidden=true>
-                        <ProgressBar value=0.0 label="Library Doctor progress" />
-                        <p class="doctor-muted" data-doctor-progress-caption=""></p>
-                    </div>
-                    <dl class="doctor-summary" data-doctor-summary="" hidden=true>
-                        <div><dt>"Songs to process"</dt><dd data-doctor-count="planned"></dd></div>
-                        <div><dt>"Albums affected"</dt><dd data-doctor-count="planned_albums"></dd></div>
-                        <div><dt>"Already optimized"</dt><dd data-doctor-count="optimized"></dd></div>
-                    </dl>
-                    <p class="doctor-muted" data-doctor-breakdown="" hidden=true></p>
-                    <p class="doctor-muted" data-doctor-missing="" hidden=true></p>
-                    <p class="doctor-muted" data-doctor-stale="" hidden=true>"Options changed. Analyze again to review the new plan."</p>
-                    <p data-doctor-result="" role="status" hidden=true></p>
-                    <div data-doctor-issues="" hidden=true>
-                        <Notice tone=Tone::Warning>
-                            <p data-doctor-issue-count=""></p>
-                            <ul data-doctor-messages=""></ul>
-                        </Notice>
-                    </div>
-                    <form data-doctor-confirm="" hidden=true>
-                        <p class="doctor-muted">"Optimization uses the options saved with this analysis."</p>
-                        <p data-doctor-quarantine="" hidden=true>"Duplicates will be moved to .audio-audit-doctor-duplicates in your music directory."</p>
-                        <Button kind=ButtonType::Submit>"Optimize library"</Button>
-                    </form>
-                </div>
             </Section>
-        </main>
-    }).into_response())
-}
-
-pub(super) async fn overview(State(app): State<App>) -> Response {
-    match Doctor::overview(app.music_root).await {
-        Ok(totals) => ([(header::CACHE_CONTROL, "no-store")], Json(totals)).into_response(),
-        Err(error) => {
-            eprintln!("Read library overview: {error:#}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not read your music directory",
-            )
-                .into_response()
-        }
+            <Section class="doctor-surface doctor-job ak-stack" flush=true
+                attr:data-doctor-job="" attr:hidden=true attr:aria-labelledby="doctor-phase">
+                <h2 id="doctor-phase" data-doctor-phase="" aria-live="polite"></h2>
+                <div data-doctor-progress="" hidden=true>
+                    <ProgressBar value=0.0 label="Library Doctor progress" />
+                    <p class="doctor-muted" data-doctor-progress-caption=""></p>
+                </div>
+                <dl class="doctor-summary" data-doctor-summary="" hidden=true>
+                    <div><dt>"Songs to process"</dt><dd data-doctor-count="planned"></dd></div>
+                    <div><dt>"Albums affected"</dt><dd data-doctor-count="planned_albums"></dd></div>
+                    <div><dt>"Already optimized"</dt><dd data-doctor-count="optimized"></dd></div>
+                </dl>
+                <p class="doctor-muted" data-doctor-breakdown="" hidden=true></p>
+                <p class="doctor-muted" data-doctor-missing="" hidden=true></p>
+                <p class="doctor-muted" data-doctor-stale="" hidden=true>"Options changed. Analyze again to review the new plan."</p>
+                <p data-doctor-result="" role="status" hidden=true></p>
+                <div data-doctor-issues="" hidden=true>
+                    <Notice tone=Tone::Warning>
+                        <p data-doctor-issue-count=""></p>
+                        <ul data-doctor-messages=""></ul>
+                    </Notice>
+                </div>
+                <form data-doctor-confirm="" class="doctor-confirm" aria-label="Confirm optimization" hidden=true>
+                    <p class="doctor-muted">"Optimization uses the options saved with this analysis."</p>
+                    <div data-doctor-quarantine="" class="doctor-quarantine" hidden=true>
+                        <h3 id="doctor-duplicates-heading">"Files to quarantine"</h3>
+                        <p class="doctor-muted">"Doctor moves these duplicates to .audio-audit-doctor-duplicates in your music directory."</p>
+                        <p data-doctor-duplicate-status="" role="status" hidden=true></p>
+                        <div class="doctor-duplicate-scroll" data-doctor-duplicate-scroll="" role="region"
+                            tabindex="0" aria-labelledby="doctor-duplicates-heading" hidden=true>
+                            <ul data-doctor-duplicates=""></ul>
+                        </div>
+                    </div>
+                    <Button kind=ButtonType::Submit class="doctor-optimize">{if scoped { "Optimize downloaded songs" } else { "Optimize library" }}</Button>
+                </form>
+            </Section>
+        </div>
     }
 }
 
-pub(super) async fn status(State(app): State<App>) -> Response {
+pub(super) async fn status(State(app): State<App>, Query(scope): Query<Scope>) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(app.doctor.status()),
+        Json(app.doctor.scoped_status(scope.watch)),
     )
         .into_response()
 }
 
+pub(super) async fn runs(State(app): State<App>) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(app.doctor.open_runs()),
+    )
+        .into_response()
+}
+
+pub(super) async fn stop(
+    State(app): State<App>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if !same_site(&headers) {
+        return StatusCode::FORBIDDEN;
+    }
+    if app.doctor.stop(id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+pub(super) async fn duplicates(
+    State(app): State<App>,
+    Query(preview): Query<DuplicatePreview>,
+) -> Response {
+    match app
+        .doctor
+        .duplicate_paths(preview.watch, preview.id, &app.music_root)
+    {
+        Some(paths) => ([(header::CACHE_CONTROL, "no-store")], Json(paths)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 pub(super) async fn analyze(
     State(app): State<App>,
+    Query(scope): Query<Scope>,
+    headers: HeaderMap,
     Json(configuration): Json<Configuration>,
 ) -> Response {
+    if !same_site(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let name = if let Some(id) = scope.watch {
+        match app.store.watch(id).await {
+            Ok(Some(watch)) => watch_name(&watch),
+            Ok(None) => {
+                return (StatusCode::NOT_FOUND, "This watch no longer exists.").into_response();
+            }
+            Err(error) => return internal_error(error, theme(&headers)),
+        }
+    } else {
+        "Full library".into()
+    };
     let options = match Options::new(
         &configuration.format,
         &configuration.bitrate,
@@ -156,7 +313,7 @@ pub(super) async fn analyze(
         Ok(options) => options,
         Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     };
-    match app.doctor.queue_analysis(options) {
+    match app.doctor.queue_analysis(options, scope.watch, name) {
         Ok(status) => {
             app.wake.notify_one();
             (StatusCode::ACCEPTED, Json(status)).into_response()
@@ -167,9 +324,14 @@ pub(super) async fn analyze(
 
 pub(super) async fn optimize(
     State(app): State<App>,
+    Query(scope): Query<Scope>,
+    headers: HeaderMap,
     Json(confirmation): Json<Confirmation>,
 ) -> Response {
-    match app.doctor.queue_optimization(confirmation.id) {
+    if !same_site(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match app.doctor.queue_optimization(confirmation.id, scope.watch) {
         Ok(status) => {
             app.wake.notify_one();
             (StatusCode::ACCEPTED, Json(status)).into_response()

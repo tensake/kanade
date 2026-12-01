@@ -207,13 +207,21 @@ async fn scan(
                 artists: artists.clone(),
                 number,
             };
-            if !store.observe_track(watch, key.clone(), &item).await? {
-                return Ok(report);
-            }
-            seen.insert(key.clone());
             let read_only = matches!(mode, ScanMode::Count | ScanMode::Capture(_))
                 || matches!(mode, ScanMode::NewOnly(baseline) if baseline.contains(&album, track));
-            let dest = match library.destination(&album, track, &artists, number) {
+            let dest = library.destination(&album, track, &artists, number);
+            let in_library = dest
+                .as_ref()
+                .is_ok_and(|dest| index.exists(dest, &album, track, &artists));
+            let auto_download = !read_only && track.available && dest.is_ok() && !in_library;
+            if !store
+                .observe_track(watch, key.clone(), &item, auto_download)
+                .await?
+            {
+                return Ok(report);
+            };
+            seen.insert(key.clone());
+            let dest = match dest {
                 Ok(path) => path,
                 Err(_) if read_only || !track.available => continue,
                 Err(error) => {
@@ -221,7 +229,7 @@ async fn scan(
                     continue;
                 }
             };
-            if index.exists(&dest, &album, track, &artists) {
+            if in_library {
                 report.skipped += 1;
                 store
                     .remember_install(&key, index.existing_file(&dest, &album, track, &artists))
@@ -243,27 +251,6 @@ async fn scan(
                 }
                 continue;
             }
-            if read_only || !track.available || store.installed_before(&key).await? {
-                continue;
-            }
-            match library
-                .install(&dest, &album, track, &artists, number)
-                .await
-            {
-                Ok(installed) => {
-                    store.remember_install(&key, Some(&dest)).await?;
-                    if installed {
-                        report.downloaded += 1;
-                        library
-                            .save_sidecars(catalog, &dest, &album, track, &artists, true)
-                            .await;
-                    } else {
-                        report.skipped += 1
-                    }
-                    index.add(&dest, &album, track, &artists);
-                }
-                Err(error) => report.fail(&track.title, error),
-            }
         }
         if !full {
             report.unverified += unmatched.len();
@@ -271,6 +258,15 @@ async fn scan(
     }
     if !report.metadata_failed {
         store.catalog_complete(watch, seen).await?;
+    }
+    while let Some((id, key, payload, title)) = store.claim_automatic_track(watch).await? {
+        let result = download_track(store, catalog, library, index, &key, &payload).await;
+        finish_download(store, id, result.as_ref().err().map(download_error)).await;
+        match result {
+            Ok(true) => report.downloaded += 1,
+            Ok(false) => report.skipped += 1,
+            Err(error) => report.fail(&title, error),
+        }
     }
     Ok(report)
 }
@@ -330,6 +326,20 @@ async fn download_requested(
     key: &str,
     payload: &str,
 ) -> Result<()> {
+    library.configure(store.download_settings().await?);
+    *index = std::mem::take(index).refresh(library.root.clone()).await?;
+    download_track(store, catalog, library, index, key, payload).await?;
+    Ok(())
+}
+
+async fn download_track(
+    store: &Store,
+    catalog: &mut Catalog,
+    library: &Library,
+    index: &mut LibraryIndex,
+    key: &str,
+    payload: &str,
+) -> Result<bool> {
     let DownloadTrack {
         album,
         track,
@@ -340,8 +350,6 @@ async fn download_requested(
         track.available && video(&track.video),
         "Track is unavailable"
     );
-    library.configure(store.download_settings().await?);
-    *index = std::mem::take(index).refresh(library.root.clone()).await?;
     let dest = library.destination(&album, &track, &artists, number)?;
     if index.exists(&dest, &album, &track, &artists) {
         store
@@ -359,19 +367,30 @@ async fn download_requested(
                 )
                 .await;
         }
-    } else {
-        let installed = library
-            .install(&dest, &album, &track, &artists, number)
-            .await?;
-        store.remember_install(key, Some(&dest)).await?;
-        index.add(&dest, &album, &track, &artists);
-        if installed {
-            library
-                .save_sidecars(catalog, &dest, &album, &track, &artists, true)
-                .await;
-        }
+        return Ok(false);
     }
-    Ok(())
+    let installed = library
+        .install(&dest, &album, &track, &artists, number)
+        .await?;
+    store.remember_install(key, Some(&dest)).await?;
+    index.add(&dest, &album, &track, &artists);
+    if installed {
+        library
+            .save_sidecars(catalog, &dest, &album, &track, &artists, true)
+            .await;
+    }
+    Ok(installed)
+}
+
+fn download_error(error: &anyhow::Error) -> String {
+    format!("{error:#}").chars().take(400).collect()
+}
+
+async fn finish_download(store: &Store, id: i64, error: Option<String>) {
+    while let Err(error) = store.finish_track(id, error.clone()).await {
+        eprintln!("Save download result: {error:#}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 pub async fn run(
@@ -399,11 +418,9 @@ pub async fn run(
                 )
                 .await
                 .err()
-                .map(|error| format!("{error:#}").chars().take(400).collect());
-                while let Err(error) = store.finish_track(id, error.clone()).await {
-                    eprintln!("Save requested download result: {error:#}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
+                .as_ref()
+                .map(download_error);
+                finish_download(&store, id, error).await;
                 continue;
             }
             Ok(None) => {}

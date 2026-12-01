@@ -16,7 +16,7 @@ use lofty::{
 
 use crate::settings::{AudioFormat, render_layout};
 
-use super::{Doctor, Options, Overview, files, refine};
+use super::{Options, Overview, Run, Status, files, refine};
 use crate::worker::{
     library::{audio_path, library_entries, normalize},
     sidecars::TIMED_LYRICS_EXTENSIONS,
@@ -212,9 +212,16 @@ pub(super) struct Plan {
     pub tracks: Vec<TrackPlan>,
 }
 
-fn paths(root: &Path, mut report: impl FnMut(walkdir::Error)) -> Result<Vec<PathBuf>> {
+fn paths(
+    root: &Path,
+    run: Option<&Run>,
+    mut report: impl FnMut(walkdir::Error),
+) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in library_entries(root) {
+        if let Some(run) = run {
+            run.check_cancelled()?;
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if error.depth() > 0 => {
@@ -251,7 +258,7 @@ impl Counts {
 
 pub(super) fn overview(root: &Path) -> Result<Overview> {
     let mut unreadable = 0;
-    let paths = paths(root, |_| unreadable += 1)?;
+    let paths = paths(root, None, |_| unreadable += 1)?;
     let mut counts = Counts::default();
     let songs = paths.len();
     for path in paths {
@@ -295,16 +302,43 @@ fn destination(root: &Path, options: &Options, song: &Song) -> Result<PathBuf> {
     Ok(song.path.with_extension(suffix))
 }
 
-pub(super) fn analyze(root: &Path, options: Options, doctor: &Doctor) -> Result<Plan> {
-    let paths = paths(root, |error| {
-        let path = error.path().map(Path::to_owned);
-        doctor.error(path.as_deref(), error.into());
-    })?;
-    doctor.update(|status| status.songs = paths.len());
+pub(super) fn analyze(
+    root: &Path,
+    options: Options,
+    run: &Run,
+    selected: Option<Vec<PathBuf>>,
+) -> Result<Plan> {
+    let scoped = selected.is_some();
+    let paths = if let Some(mut selected) = selected {
+        selected.retain(|path| {
+            if run.cancel.is_cancelled() {
+                return false;
+            }
+            path.strip_prefix(root).is_ok_and(|relative| {
+                relative.components().all(|part| {
+                    matches!(part, std::path::Component::Normal(name)
+                    if !name.to_string_lossy().starts_with(".audio-audit-"))
+                })
+            }) && audio_path(path)
+                && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+                && path.canonicalize().is_ok_and(|resolved| resolved == *path)
+        });
+        run.check_cancelled()?;
+        selected.sort_unstable();
+        selected.dedup();
+        selected
+    } else {
+        paths(root, Some(run), |error| {
+            let path = error.path().map(Path::to_owned);
+            run.error(path.as_deref(), error.into());
+        })?
+    };
+    run.update(|status| status.songs = paths.len());
     let mut totals = Counts::default();
     let mut songs = Vec::with_capacity(paths.len());
     let mut folders = HashMap::<PathBuf, HashSet<Option<AlbumKey>>>::new();
     for path in paths {
+        run.check_cancelled()?;
         match Song::read(
             path.clone(),
             options.cover || options.layout.is_some() || options.deduplicate,
@@ -312,10 +346,12 @@ pub(super) fn analyze(root: &Path, options: Options, doctor: &Doctor) -> Result<
         ) {
             Ok(mut song) => {
                 if options.deduplicate && song.title.is_some() && song.album_key().is_some() {
-                    match files::fingerprint(&song.path) {
+                    let fingerprint = files::fingerprint(&song.path, run);
+                    run.check_cancelled()?;
+                    match fingerprint {
                         Ok(hash) => song.fingerprint = Some(hash),
                         Err(error) => {
-                            doctor.error(Some(&path), error.context("Inspect audio for duplicates"))
+                            run.error(Some(&path), error.context("Inspect audio for duplicates"))
                         }
                     }
                 }
@@ -331,19 +367,20 @@ pub(super) fn analyze(root: &Path, options: Options, doctor: &Doctor) -> Result<
                     .entry(path.parent().unwrap_or(root).to_owned())
                     .or_default()
                     .insert(None);
-                doctor.error(Some(&path), error);
+                run.error(Some(&path), error);
             }
         }
-        doctor.update(|status| status.analyzed += 1);
+        run.update(|status| status.analyzed += 1);
     }
 
     let mut artwork = HashMap::new();
     let mut tracks = Vec::with_capacity(songs.len());
     for song in songs {
+        run.check_cancelled()?;
         let destination = match destination(root, &options, &song) {
             Ok(path) => path,
             Err(error) => {
-                doctor.error(Some(&song.path), error);
+                run.error(Some(&song.path), error);
                 continue;
             }
         };
@@ -366,20 +403,20 @@ pub(super) fn analyze(root: &Path, options: Options, doctor: &Doctor) -> Result<
                 })
         });
         let folder = song.path.parent().unwrap_or(root);
-        let folder_cover =
-            if (options.cover || options.deduplicate || destination.parent() != Some(folder))
-                && song.album.is_some()
-                && folders
-                    .get(folder)
-                    .is_some_and(|keys| keys.len() == 1 && !keys.contains(&None))
-            {
-                artwork
-                    .entry(folder.to_owned())
-                    .or_insert_with(|| refine::folder_cover(folder))
-                    .clone()
-            } else {
-                None
-            };
+        let folder_cover = if !scoped
+            && (options.cover || options.deduplicate || destination.parent() != Some(folder))
+            && song.album.is_some()
+            && folders
+                .get(folder)
+                .is_some_and(|keys| keys.len() == 1 && !keys.contains(&None))
+        {
+            artwork
+                .entry(folder.to_owned())
+                .or_insert_with(|| refine::folder_cover(folder))
+                .clone()
+        } else {
+            None
+        };
         let cover = options.cover
             && song.album_key().is_some()
             && song.cover_size(folder_cover.as_ref()) < COVER_MIN;
@@ -419,6 +456,7 @@ pub(super) fn analyze(root: &Path, options: Options, doctor: &Doctor) -> Result<
     let mut keepers = HashMap::new();
     let mut destinations = HashMap::<PathBuf, usize>::new();
     for item in &mut tracks {
+        run.check_cancelled()?;
         if let (Some(hash), Some(album), Some(title), Some(samples), Some(channels)) = (
             &item.song.fingerprint,
             item.song.album_key(),
@@ -438,12 +476,13 @@ pub(super) fn analyze(root: &Path, options: Options, doctor: &Doctor) -> Result<
 
     let mut planned_albums = HashSet::new();
     for item in &mut tracks {
+        run.check_cancelled()?;
         if item.duplicate_of.is_none()
             && item.destination != item.song.path
             && (destinations[&item.destination] > 1 || item.destination.symlink_metadata().is_ok())
         {
             item.conflict = true;
-            doctor.error(
+            run.error(
                 Some(&item.song.path),
                 anyhow::anyhow!(
                     "Destination conflicts with another file: {}",
@@ -452,38 +491,53 @@ pub(super) fn analyze(root: &Path, options: Options, doctor: &Doctor) -> Result<
             );
         }
     }
-    doctor.update(|status| {
-        status.albums = totals.albums.len();
-        status.artists = totals.artists.len();
-        for item in &tracks {
-            if item.conflict {
-                continue;
-            }
-            let missing =
-                item.song.missing_tags(&options, item.has_lyrics) && item.duplicate_of.is_none();
-            status.missing_tags += usize::from(missing);
-            if !item.needs_work() {
-                let dedup_checked = !options.deduplicate
-                    || (item.song.fingerprint.is_some()
-                        && item.song.samples.is_some()
-                        && item.song.channels.is_some());
-                status.optimized += usize::from(!missing && dedup_checked);
-                continue;
-            }
-            status.planned += 1;
-            planned_albums.extend(item.song.album_key());
-            if item.duplicate_of.is_some() {
-                status.duplicates += 1;
-            } else {
-                status.moves += usize::from(
-                    item.destination.with_extension("") != item.song.path.with_extension(""),
-                );
-                status.conversions += usize::from(item.convert);
-                status.covers += usize::from(item.cover);
-                status.lyrics += usize::from(item.lyrics);
-            }
+    let mut summary = Status {
+        albums: totals.albums.len(),
+        artists: totals.artists.len(),
+        ..Status::default()
+    };
+    for item in &tracks {
+        run.check_cancelled()?;
+        if item.conflict {
+            continue;
         }
-        status.planned_albums = planned_albums.len();
+        let missing =
+            item.song.missing_tags(&options, item.has_lyrics) && item.duplicate_of.is_none();
+        summary.missing_tags += usize::from(missing);
+        if !item.needs_work() {
+            let dedup_checked = !options.deduplicate
+                || (item.song.fingerprint.is_some()
+                    && item.song.samples.is_some()
+                    && item.song.channels.is_some());
+            summary.optimized += usize::from(!missing && dedup_checked);
+            continue;
+        }
+        summary.planned += 1;
+        planned_albums.extend(item.song.album_key());
+        if item.duplicate_of.is_some() {
+            summary.duplicates += 1;
+        } else {
+            summary.moves += usize::from(
+                item.destination.with_extension("") != item.song.path.with_extension(""),
+            );
+            summary.conversions += usize::from(item.convert);
+            summary.covers += usize::from(item.cover);
+            summary.lyrics += usize::from(item.lyrics);
+        }
+    }
+    summary.planned_albums = planned_albums.len();
+    run.update(|status| {
+        status.albums = summary.albums;
+        status.artists = summary.artists;
+        status.planned = summary.planned;
+        status.planned_albums = summary.planned_albums;
+        status.optimized = summary.optimized;
+        status.missing_tags = summary.missing_tags;
+        status.duplicates = summary.duplicates;
+        status.moves = summary.moves;
+        status.conversions = summary.conversions;
+        status.covers = summary.covers;
+        status.lyrics = summary.lyrics;
     });
     Ok(Plan { options, tracks })
 }

@@ -19,7 +19,7 @@ use serde::Deserialize;
 use tokio::{process::Command, time::timeout};
 
 use super::{
-    Doctor, Options,
+    Cancelled, Options, Run,
     plan::{Plan, Song, TrackPlan},
     refine::{CoverCache, Updates, refine, save_lyrics, upgrade_folder_cover},
 };
@@ -123,32 +123,40 @@ async fn check_streams(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn fingerprint(path: &Path) -> Result<String> {
+pub(super) fn fingerprint(path: &Path, run: &Run) -> Result<String> {
     // analyze runs on a blocking thread so its file scan cannot starve HTTP requests.
     tokio::runtime::Handle::current().block_on(async {
-        check_streams(path).await?;
-        let mut command = ffmpeg(path);
-        command.args([
-            "-map",
-            "0:a:0",
-            "-c:a",
-            "pcm_f64le",
-            "-f",
-            "hash",
-            "-hash",
-            "sha256",
-            "-",
-        ]);
-        let output = run(command, 120).await?;
-        let hash = String::from_utf8(output.stdout)?;
-        ensure!(
-            hash.trim()
-                .strip_prefix("SHA256=")
-                .is_some_and(|hex| hex.len() == 64),
-            "Missing audio fingerprint"
-        );
-        Ok(hash)
+        tokio::select! {
+            biased;
+            _ = run.cancel.cancelled() => Err(Cancelled.into()),
+            result = fingerprint_audio(path) => result,
+        }
     })
+}
+
+async fn fingerprint_audio(path: &Path) -> Result<String> {
+    check_streams(path).await?;
+    let mut command = ffmpeg(path);
+    command.args([
+        "-map",
+        "0:a:0",
+        "-c:a",
+        "pcm_f64le",
+        "-f",
+        "hash",
+        "-hash",
+        "sha256",
+        "-",
+    ]);
+    let output = run(command, 120).await?;
+    let hash = String::from_utf8(output.stdout)?;
+    ensure!(
+        hash.trim()
+            .strip_prefix("SHA256=")
+            .is_some_and(|hex| hex.len() == 64),
+        "Missing audio fingerprint"
+    );
+    Ok(hash)
 }
 
 fn tags(path: &Path) -> Result<lofty::file::TaggedFile> {
@@ -384,8 +392,9 @@ async fn apply(
     options: &Options,
     updates: Updates,
     store: &Store,
-    doctor: &Doctor,
+    run: &Run,
 ) -> Result<bool> {
+    run.check_cancelled()?;
     let source = &item.song.path;
     let destination = &item.destination;
     let parent = destination.parent().context("Missing destination folder")?;
@@ -405,7 +414,11 @@ async fn apply(
         let bitrate = options.bitrate;
         let permissions = fs::metadata(source)?.permissions();
         if let Some(format) = format {
-            convert(source, &output, format, bitrate).await?;
+            tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => return Err(Cancelled.into()),
+                result = convert(source, &output, format, bitrate) => result?,
+            }
         }
         let source_for_tags = source.clone();
         let tagged_output = output.clone();
@@ -429,6 +442,8 @@ async fn apply(
             Ok::<_, anyhow::Error>(())
         })
         .await??;
+        // After publication starts, finish the associated sidecars and Watchlist update.
+        run.check_cancelled()?;
         item.song.verify()?;
         let sidecars = copy_lyrics(source, destination, false)?;
         if source == destination {
@@ -443,22 +458,22 @@ async fn apply(
         }
         drop(stage);
         changed = true;
-        finish_move(source, destination, sidecars, store, doctor).await;
+        finish_move(source, destination, sidecars, store, run).await;
     } else if source != destination {
         let sidecars = copy_lyrics(source, destination, false)?;
         publish_move(source, destination)?;
         changed = true;
-        finish_move(source, destination, sidecars, store, doctor).await;
+        finish_move(source, destination, sidecars, store, run).await;
     }
     if let Some((cover, path)) = folder_update
         && let Err(error) = upgrade_folder_cover(path, &cover).await
     {
-        doctor.error(Some(path), error.context("Update album cover file"));
+        run.error(Some(path), error.context("Update album cover file"));
     }
     if let Some(lyrics) = updates.lyrics {
         if let Err(error) = save_lyrics(destination, &lyrics) {
-            doctor.error(Some(destination), error.context("Write lyrics"));
-            doctor.update(|status| status.unresolved += 1);
+            run.error(Some(destination), error.context("Write lyrics"));
+            run.update(|status| status.unresolved += 1);
         } else {
             changed = true;
         }
@@ -471,18 +486,18 @@ async fn finish_move(
     destination: &Path,
     sidecars: Vec<PathBuf>,
     store: &Store,
-    doctor: &Doctor,
+    run: &Run,
 ) {
     if source != destination
         && let Err(error) = store.relocate(source, destination).await
     {
-        doctor.error(
+        run.error(
             Some(destination),
             error.context("Update Watchlist location"),
         );
     }
     if let Err(error) = clean_lyrics(source, sidecars) {
-        doctor.error(Some(source), error.context("Clean up moved lyrics"));
+        run.error(Some(source), error.context("Clean up moved lyrics"));
     }
 }
 
@@ -491,7 +506,7 @@ async fn quarantine(
     song: &Song,
     keeper: &Path,
     store: &Store,
-    doctor: &Doctor,
+    run: &Run,
 ) -> Result<()> {
     song.verify()?;
     let folder = root.join(DUPLICATES);
@@ -508,19 +523,19 @@ async fn quarantine(
     publish_move(&song.path, &destination)?;
     let _ = staging.keep();
     if let Err(error) = copy_lyrics(&destination, keeper, true) {
-        doctor.error(
+        run.error(
             Some(keeper),
             error.context("Preserve duplicate lyrics beside the kept song"),
         );
     }
-    finish_move(&song.path, keeper, sidecars, store, doctor).await;
+    finish_move(&song.path, keeper, sidecars, store, run).await;
     Ok(())
 }
 
 pub(super) async fn optimize(
     root: &Path,
-    plan: Plan,
-    doctor: &Doctor,
+    plan: &Plan,
+    run: &Run,
     catalog: &mut Catalog,
     store: &Store,
 ) {
@@ -536,6 +551,9 @@ pub(super) async fn optimize(
         .iter()
         .filter(|item| !item.conflict && item.duplicate_of.is_none())
     {
+        if run.cancel.is_cancelled() {
+            return;
+        }
         if !item.needs_work() {
             if duplicate_origins.contains(&item.song.path)
                 && item.song.verify().is_ok()
@@ -547,10 +565,14 @@ pub(super) async fn optimize(
         }
         let (result, unresolved) = match item.song.verify() {
             Ok(()) => {
-                let updates = refine(item, catalog, &mut cache, store, doctor).await;
+                let updates = tokio::select! {
+                    biased;
+                    _ = run.cancel.cancelled() => return,
+                    updates = refine(item, catalog, &mut cache, store, run) => updates,
+                };
                 let unresolved = updates.unresolved;
                 (
-                    apply(root, item, &plan.options, updates, store, doctor).await,
+                    apply(root, item, &plan.options, updates, store, run).await,
                     unresolved,
                 )
             }
@@ -563,14 +585,15 @@ pub(super) async fn optimize(
                 {
                     keepers.insert(&item.song.path, (&item.destination, stamp));
                 }
-                doctor.update(|status| {
+                run.update(|status| {
                     status.changed += usize::from(changed);
                     status.unresolved += usize::from(unresolved);
                 });
             }
-            Err(error) => doctor.error(Some(&item.song.path), error),
+            Err(error) if error.is::<Cancelled>() => return,
+            Err(error) => run.error(Some(&item.song.path), error),
         }
-        doctor.update(|status| status.processed += 1);
+        run.update(|status| status.processed += 1);
     }
 
     for item in plan
@@ -578,6 +601,9 @@ pub(super) async fn optimize(
         .iter()
         .filter(|item| item.duplicate_of.is_some())
     {
+        if run.cancel.is_cancelled() {
+            return;
+        }
         let keeper = item
             .duplicate_of
             .as_ref()
@@ -590,17 +616,17 @@ pub(super) async fn optimize(
                 (parent, Ok(current))
                     if parent.as_deref() == path.parent() && current == *stamp =>
                 {
-                    quarantine(root, &item.song, path, store, doctor).await
+                    quarantine(root, &item.song, path, store, run).await
                 }
                 _ => Err(anyhow::anyhow!("The copy to keep changed after analysis")),
             },
             None => Err(anyhow::anyhow!("The copy to keep could not be verified")),
         };
         match result {
-            Ok(()) => doctor.update(|status| status.changed += 1),
-            Err(error) => doctor.error(Some(&item.song.path), error),
+            Ok(()) => run.update(|status| status.changed += 1),
+            Err(error) => run.error(Some(&item.song.path), error),
         }
-        doctor.update(|status| status.processed += 1);
+        run.update(|status| status.processed += 1);
     }
 }
 

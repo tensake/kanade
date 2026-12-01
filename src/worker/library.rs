@@ -18,6 +18,7 @@ use walkdir::WalkDir;
 
 use crate::{
     catalog::{Album, Credit, Track},
+    cookies::YouTubeCookies,
     settings::{AudioFormat, DownloadSettings, render_layout},
 };
 
@@ -239,6 +240,7 @@ impl LibraryIndex {
 pub struct Library {
     pub root: PathBuf,
     pub(super) settings: DownloadSettings,
+    youtube_cookies: Option<YouTubeCookies>,
 }
 
 fn folder_artist<'a>(album: &'a Album, artists: &'a [Credit]) -> Option<&'a str> {
@@ -257,7 +259,16 @@ impl Library {
     pub fn new(root: PathBuf, settings: DownloadSettings) -> Result<Self> {
         fs::create_dir_all(&root)?;
         let root = root.canonicalize().context("Open the music directory")?;
-        Ok(Self { root, settings })
+        Ok(Self {
+            root,
+            settings,
+            youtube_cookies: None,
+        })
+    }
+
+    pub fn with_youtube_cookies(mut self, cookies: YouTubeCookies) -> Self {
+        self.youtube_cookies = Some(cookies);
+        self
     }
 
     pub fn configure(&mut self, settings: DownloadSettings) {
@@ -286,21 +297,16 @@ impl Library {
         Ok(destination)
     }
 
-    async fn install_url(
+    async fn fetch_audio(
         &self,
         url: &str,
-        dest: &Path,
-        album: &Album,
-        track: &Track,
-        artists: &[Credit],
-        number: u32,
-    ) -> Result<bool> {
-        let parent = dest.parent().context("Missing music destination")?;
-        music_directory(&self.root, parent)?;
-        let temp = tempfile::Builder::new()
-            .prefix(".audio-audit-")
-            .tempdir_in(parent)?;
+        directory: &Path,
+        cookies: Option<&Path>,
+    ) -> Result<std::process::Output> {
         let mut command = Command::new("yt-dlp");
+        if let Some(cookies) = cookies {
+            command.arg("--cookies").arg(cookies);
+        }
         command
             .args([
                 "--ignore-config",
@@ -318,21 +324,60 @@ impl Library {
                 self.settings.format.extension(),
                 "-o",
             ])
-            .arg(temp.path().join("track.%(ext)s"))
+            .arg(directory.join("track.%(ext)s"))
             .arg("--")
             .arg(url)
             .kill_on_drop(true);
-        let output = timeout(Duration::from_secs(900), command.output())
+        timeout(Duration::from_secs(900), command.output())
             .await
             .context("YouTube download timed out")?
-            .context("Run yt-dlp")?;
+            .context("Run yt-dlp")
+    }
+
+    async fn install_url(
+        &self,
+        url: &str,
+        dest: &Path,
+        album: &Album,
+        track: &Track,
+        artists: &[Credit],
+        number: u32,
+    ) -> Result<bool> {
+        let parent = dest.parent().context("Missing music destination")?;
+        music_directory(&self.root, parent)?;
+        let temp = tempfile::Builder::new()
+            .prefix(".audio-audit-")
+            .tempdir_in(parent)?;
+        let output = self.fetch_audio(url, temp.path(), None).await?;
         if !output.status.success() {
-            let error = String::from_utf8_lossy(&output.stderr);
-            let detail = error
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr
                 .lines()
                 .find(|line| line.starts_with("ERROR:"))
                 .unwrap_or("yt-dlp failed");
-            bail!("{detail}");
+            if !detail
+                .to_ascii_lowercase()
+                .contains("sign in to confirm your age")
+            {
+                bail!("{detail}");
+            }
+            let cookies = match &self.youtube_cookies {
+                Some(cookies) => cookies.snapshot().await?,
+                None => None,
+            };
+            let Some(cookies) = cookies else {
+                bail!(
+                    "YouTube requires age verification. Import cookies in Settings → Downloads, then retry."
+                );
+            };
+            let authenticated = self
+                .fetch_audio(url, temp.path(), Some(cookies.path()))
+                .await?;
+            if !authenticated.status.success() {
+                bail!(
+                    "YouTube download failed with the imported cookies. Check that the track plays in your browser while signed in, then export fresh cookies and retry."
+                );
+            }
         }
 
         let audio = temp

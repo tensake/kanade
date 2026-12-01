@@ -1,5 +1,5 @@
 use super::*;
-use crate::worker::doctor::{Doctor, Phase, plan};
+use crate::worker::doctor::{Doctor, Phase, Run, plan};
 use crate::{
     catalog::Lyrics,
     worker::doctor::refine::{picture_size, read_picture},
@@ -84,7 +84,7 @@ async fn quarantines_exact_audio_and_preserves_lyrics_and_watch_paths() -> Resul
         true,
     )?;
     let mut catalog = Catalog::new()?;
-    doctor.queue_analysis(options.clone())?;
+    doctor.queue_analysis(options.clone(), None, "All".into())?;
     assert!(doctor.run_next(&library, &mut catalog, &store).await);
     let review = doctor.status();
     assert!(review.phase == Phase::Review);
@@ -98,8 +98,14 @@ async fn quarantines_exact_audio_and_preserves_lyrics_and_watch_paths() -> Resul
         (3, 3, 2, 1)
     );
     assert!(first.exists() && second.exists() && alternate.exists());
-    assert!(doctor.queue_optimization(review.id + 1).is_err());
-    doctor.queue_optimization(review.id)?;
+    assert_eq!(
+        doctor.duplicate_paths(None, review.id, &root),
+        Some(vec!["copy.flac".into()])
+    );
+    assert!(doctor.duplicate_paths(Some(1), review.id, &root).is_none());
+    assert!(doctor.queue_optimization(review.id, Some(1)).is_err());
+    assert!(doctor.queue_optimization(review.id + 1, None).is_err());
+    doctor.queue_optimization(review.id, None)?;
     assert!(doctor.run_next(&library, &mut catalog, &store).await);
     let result = doctor.status();
     assert!(result.phase == Phase::Complete);
@@ -124,7 +130,7 @@ async fn quarantines_exact_audio_and_preserves_lyrics_and_watch_paths() -> Resul
         |row| row.get(0),
     )?;
     assert_eq!(Path::new(&path), audio);
-    doctor.queue_analysis(options)?;
+    doctor.queue_analysis(options, None, "All".into())?;
     doctor.run_next(&library, &mut catalog, &store).await;
     let status = doctor.status();
     assert_eq!(
@@ -170,9 +176,9 @@ async fn applies_cover_and_lyrics_atomically_and_rejects_a_changed_source() -> R
             .arg(path);
         run(command, 15).await?;
     }
-    let doctor = Doctor::default();
+    let doctor = Run::default();
     let options = Options::new("keep", "", String::new(), false, true, true, false)?;
-    let plan = plan::analyze(&root, options.clone(), &doctor)?;
+    let plan = plan::analyze(&root, options.clone(), &doctor, None)?;
     let item = &plan.tracks[0];
     assert!(item.cover && item.lyrics);
     fs::write(audio.with_extension("lrc"), "")?;

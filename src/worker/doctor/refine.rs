@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    Doctor,
+    Run,
     files::{ffmpeg, run, stage_file},
     plan::{COVER_MIN, Stamp, TrackPlan},
 };
@@ -86,7 +86,7 @@ pub(super) async fn refine(
     catalog: &mut Catalog,
     cache: &mut CoverCache,
     store: &Store,
-    doctor: &Doctor,
+    run: &Run,
 ) -> Updates {
     let song = &item.song;
     let mut cover = None;
@@ -119,7 +119,7 @@ pub(super) async fn refine(
                     }
             }),
             Err(error) => {
-                doctor.error(Some(&song.path), error.context("Read watch metadata"));
+                run.error(Some(&song.path), error.context("Read watch metadata"));
                 None
             }
         }
@@ -176,7 +176,7 @@ pub(super) async fn refine(
             Ok(_) => unresolved = true,
             Err(error) => {
                 unresolved = true;
-                doctor.error(Some(&song.path), anyhow::anyhow!("Cover lookup: {error}"));
+                run.error(Some(&song.path), anyhow::anyhow!("Cover lookup: {error}"));
             }
         }
     }
@@ -189,7 +189,7 @@ pub(super) async fn refine(
             Ok(picture) => cover = Some(picture),
             Err(error) => {
                 unresolved = true;
-                doctor.error(Some(&song.path), error.context("Preserve local cover"));
+                run.error(Some(&song.path), error.context("Preserve local cover"));
             }
         }
     }
@@ -229,11 +229,11 @@ pub(super) async fn refine(
             Ok(Ok(None)) => unresolved = true,
             Ok(Err(error)) => {
                 unresolved = true;
-                doctor.error(Some(&song.path), error.context("Lyrics lookup"));
+                run.error(Some(&song.path), error.context("Lyrics lookup"));
             }
             Err(error) => {
                 unresolved = true;
-                doctor.error(
+                run.error(
                     Some(&song.path),
                     anyhow::Error::from(error).context("Lyrics lookup"),
                 );

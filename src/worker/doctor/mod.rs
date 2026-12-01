@@ -3,13 +3,15 @@ mod plan;
 mod refine;
 
 use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+use tokio_util::sync::CancellationToken;
 
 use super::Library;
 use crate::{
@@ -19,28 +21,62 @@ use crate::{
 };
 
 #[derive(Clone, Default)]
-pub struct Doctor(Arc<Mutex<Job>>);
+pub struct Doctor(Arc<Mutex<Jobs>>);
 
 #[derive(Default)]
+struct Jobs {
+    by_scope: HashMap<Option<i64>, Job>,
+    open: BTreeMap<u64, Option<i64>>,
+    queue: VecDeque<Option<i64>>,
+    latest: Option<i64>,
+    sequence: u64,
+}
+
 struct Job {
-    status: Status,
+    run: Run,
+    name: String,
     pending: Option<Work>,
-    plan: Option<plan::Plan>,
+    plan: Option<Arc<plan::Plan>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Run {
+    status: Arc<Mutex<Status>>,
+    cancel: CancellationToken,
 }
 
 enum Work {
     Analyze(Options),
-    Optimize(plan::Plan),
+    Optimize(Arc<plan::Plan>),
 }
 
-#[derive(Clone)]
+#[derive(Debug)]
+struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Doctor run was stopped")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+#[derive(Clone, Serialize)]
 pub struct Options {
+    #[serde(serialize_with = "serialize_output_format")]
     format: Option<AudioFormat>,
     bitrate: Option<u16>,
     layout: Option<String>,
     cover: bool,
     lyrics: bool,
     deduplicate: bool,
+}
+
+fn serialize_output_format<S: Serializer>(
+    format: &Option<AudioFormat>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(format.map_or("keep", AudioFormat::extension))
 }
 
 // Record the requested bitrate so a variable-rate encoder is not applied repeatedly.
@@ -95,7 +131,11 @@ impl Options {
 #[derive(Clone, Default, Serialize)]
 pub struct Status {
     pub id: u64,
+    #[serde(skip)]
+    pub watch: Option<i64>,
+    options: Option<Options>,
     pub phase: Phase,
+    pub stopping: bool,
     pub analyzed: usize,
     pub songs: usize,
     pub albums: usize,
@@ -128,6 +168,32 @@ pub enum Phase {
     Optimizing,
     Complete,
     Failed,
+    Cancelled,
+}
+
+impl Phase {
+    fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::QueuedAnalysis | Self::Analyzing | Self::QueuedOptimization | Self::Optimizing
+        )
+    }
+
+    pub fn is_open(self) -> bool {
+        self.is_active() || self == Self::Review
+    }
+}
+
+#[derive(Serialize)]
+pub struct RunSummary {
+    id: u64,
+    watch: Option<i64>,
+    latest: bool,
+    name: String,
+    phase: Phase,
+    stopping: bool,
+    count: usize,
+    total: usize,
 }
 
 #[derive(Default, Serialize)]
@@ -138,17 +204,20 @@ pub struct Overview {
     pub unreadable: usize,
 }
 
-impl Doctor {
-    pub async fn overview(root: PathBuf) -> Result<Overview> {
-        tokio::task::spawn_blocking(move || plan::overview(&root)).await?
-    }
-
-    pub fn status(&self) -> Status {
-        self.0.lock().expect("Doctor state").status.clone()
+impl Run {
+    fn snapshot(&self) -> Status {
+        self.status.lock().expect("Doctor run status").clone()
     }
 
     fn update(&self, update: impl FnOnce(&mut Status)) {
-        update(&mut self.0.lock().expect("Doctor state").status);
+        update(&mut self.status.lock().expect("Doctor run status"));
+    }
+
+    fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        Ok(())
     }
 
     fn error(&self, path: Option<&Path>, error: anyhow::Error) {
@@ -166,41 +235,181 @@ impl Doctor {
             }
         });
     }
+}
 
-    pub fn queue_analysis(&self, options: Options) -> Result<Status> {
-        let mut job = self.0.lock().expect("Doctor state");
-        if matches!(
-            job.status.phase,
-            Phase::QueuedAnalysis
-                | Phase::Analyzing
-                | Phase::QueuedOptimization
-                | Phase::Optimizing
-        ) {
-            bail!("Doctor is already running");
+impl Doctor {
+    pub async fn overview(root: PathBuf) -> Result<Overview> {
+        tokio::task::spawn_blocking(move || plan::overview(&root)).await?
+    }
+
+    pub fn status(&self) -> Status {
+        let jobs = self.0.lock().expect("Doctor jobs");
+        jobs.by_scope
+            .get(&jobs.latest)
+            .map_or_else(Status::default, |job| job.run.snapshot())
+    }
+
+    pub fn scoped_status(&self, watch: Option<i64>) -> Status {
+        self.0
+            .lock()
+            .expect("Doctor jobs")
+            .by_scope
+            .get(&watch)
+            .map_or_else(Status::default, |job| job.run.snapshot())
+    }
+
+    pub fn open_runs(&self) -> Vec<RunSummary> {
+        let jobs = self.0.lock().expect("Doctor jobs");
+        jobs.open
+            .values()
+            .map(|watch| {
+                let job = &jobs.by_scope[watch];
+                let status = job.run.status.lock().expect("Doctor run status");
+                let (count, total) = match status.phase {
+                    Phase::QueuedAnalysis | Phase::Analyzing => (status.analyzed, status.songs),
+                    _ => (status.processed, status.planned),
+                };
+                RunSummary {
+                    id: status.id,
+                    watch: status.watch,
+                    latest: status.watch == jobs.latest,
+                    name: job.name.clone(),
+                    phase: status.phase,
+                    stopping: status.stopping,
+                    count,
+                    total,
+                }
+            })
+            .collect()
+    }
+
+    pub fn duplicate_paths(&self, watch: Option<i64>, id: u64, root: &Path) -> Option<Vec<String>> {
+        let plan = {
+            let jobs = self.0.lock().expect("Doctor jobs");
+            let job = jobs.by_scope.get(&watch)?;
+            let status = job.run.status.lock().expect("Doctor run status");
+            if status.id != id || status.phase != Phase::Review {
+                return None;
+            }
+            job.plan.clone()?
+        };
+        let mut paths: Vec<_> = plan
+            .tracks
+            .iter()
+            .filter(|item| item.duplicate_of.is_some())
+            .map(|item| {
+                item.song
+                    .path
+                    .strip_prefix(root)
+                    .unwrap_or(&item.song.path)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        paths.sort_unstable();
+        Some(paths)
+    }
+
+    pub fn queue_analysis(
+        &self,
+        options: Options,
+        watch: Option<i64>,
+        name: String,
+    ) -> Result<Status> {
+        let mut jobs = self.0.lock().expect("Doctor jobs");
+        if jobs.by_scope.get(&watch).is_some_and(|job| {
+            job.run
+                .status
+                .lock()
+                .expect("Doctor run status")
+                .phase
+                .is_active()
+        }) {
+            bail!("Doctor is already running for this scope");
         }
-        job.plan = None;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        job.status = Status {
-            id: now.max(job.status.id + 1),
+        jobs.sequence = now.max(jobs.sequence + 1);
+        jobs.latest = watch;
+        let status = Status {
+            id: jobs.sequence,
+            watch,
+            options: Some(options.clone()),
             phase: Phase::QueuedAnalysis,
             ..Status::default()
         };
-        job.pending = Some(Work::Analyze(options));
-        Ok(job.status.clone())
+        let previous = jobs.by_scope.insert(
+            watch,
+            Job {
+                run: Run {
+                    status: Arc::new(Mutex::new(status.clone())),
+                    cancel: CancellationToken::new(),
+                },
+                name,
+                pending: Some(Work::Analyze(options)),
+                plan: None,
+            },
+        );
+        if let Some(previous) = &previous {
+            jobs.open
+                .remove(&previous.run.status.lock().expect("Doctor run status").id);
+        }
+        jobs.open.insert(status.id, watch);
+        jobs.queue.push_back(watch);
+        drop(jobs);
+        drop(previous);
+        Ok(status)
     }
 
-    pub fn queue_optimization(&self, id: u64) -> Result<Status> {
-        let mut job = self.0.lock().expect("Doctor state");
-        if job.status.phase != Phase::Review || job.status.id != id {
+    pub fn queue_optimization(&self, id: u64, watch: Option<i64>) -> Result<Status> {
+        let mut jobs = self.0.lock().expect("Doctor jobs");
+        let job = jobs
+            .by_scope
+            .get_mut(&watch)
+            .context("This analysis has expired. Analyze the library again.")?;
+        let mut status = job.run.status.lock().expect("Doctor run status");
+        if status.phase != Phase::Review || status.id != id {
             bail!("This analysis has expired. Analyze the library again.");
         }
-        let plan = job.plan.take().context("No analysis to optimize")?;
-        job.status.phase = Phase::QueuedOptimization;
-        job.pending = Some(Work::Optimize(plan));
-        Ok(job.status.clone())
+        job.pending = Some(Work::Optimize(
+            job.plan.take().context("No analysis to optimize")?,
+        ));
+        status.phase = Phase::QueuedOptimization;
+        let snapshot = status.clone();
+        drop(status);
+        jobs.latest = watch;
+        jobs.queue.push_back(watch);
+        Ok(snapshot)
+    }
+
+    pub fn stop(&self, id: u64) -> bool {
+        let mut jobs = self.0.lock().expect("Doctor jobs");
+        let Some(&watch) = jobs.open.get(&id) else {
+            return false;
+        };
+        let job = jobs.by_scope.get_mut(&watch).expect("open Doctor job");
+        let mut status = job.run.status.lock().expect("Doctor run status");
+        match status.phase {
+            Phase::Analyzing | Phase::Optimizing => {
+                status.stopping = true;
+                job.run.cancel.cancel();
+            }
+            Phase::QueuedAnalysis | Phase::QueuedOptimization | Phase::Review => {
+                status.phase = Phase::Cancelled;
+                job.run.cancel.cancel();
+                let pending = job.pending.take();
+                let plan = job.plan.take();
+                drop(status);
+                jobs.open.remove(&id);
+                jobs.queue.retain(|scope| *scope != watch);
+                drop(jobs);
+                drop((pending, plan));
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub(super) async fn run_next(
@@ -209,41 +418,127 @@ impl Doctor {
         catalog: &mut Catalog,
         store: &Store,
     ) -> bool {
-        let pending = self.0.lock().expect("Doctor state").pending.take();
-        let result = match pending {
-            Some(Work::Analyze(options)) => {
-                self.update(|status| status.phase = Phase::Analyzing);
-                let root = library.root.clone();
-                let doctor = self.clone();
-                match tokio::task::spawn_blocking(move || plan::analyze(&root, options, &doctor))
-                    .await
-                {
-                    Ok(Ok(plan)) => {
-                        let mut job = self.0.lock().expect("Doctor state");
-                        job.status.phase = if job.status.planned == 0 {
-                            Phase::Complete
-                        } else {
-                            Phase::Review
-                        };
-                        job.plan = Some(plan);
-                        Ok(())
-                    }
-                    Ok(Err(error)) => Err(error),
-                    Err(error) => Err(error.into()),
-                }
-            }
-            Some(Work::Optimize(plan)) => {
-                self.update(|status| status.phase = Phase::Optimizing);
-                files::optimize(&library.root, plan, self, catalog, store).await;
-                self.update(|status| status.phase = Phase::Complete);
-                Ok(())
-            }
-            None => return false,
+        let (watch, run, work) = {
+            let mut jobs = self.0.lock().expect("Doctor jobs");
+            let Some(watch) = jobs.queue.pop_front() else {
+                return false;
+            };
+            let job = jobs.by_scope.get_mut(&watch).expect("queued Doctor job");
+            let work = job.pending.take().expect("queued Doctor work");
+            job.run.update(|status| {
+                status.phase = match work {
+                    Work::Analyze(_) => Phase::Analyzing,
+                    Work::Optimize(_) => Phase::Optimizing,
+                };
+            });
+            (watch, job.run.clone(), work)
         };
-        if let Err(error) = result {
-            self.error(None, error);
-            self.update(|status| status.phase = Phase::Failed);
+
+        let result = match work {
+            Work::Analyze(options) => {
+                analyze(library.root.clone(), store, watch, options, run.clone())
+                    .await
+                    .map(Some)
+            }
+            Work::Optimize(plan) => {
+                files::optimize(&library.root, &plan, &run, catalog, store).await;
+                Ok(None)
+            }
+        };
+
+        let (mut plan, failed) = match result {
+            Ok(plan) => (plan, false),
+            Err(error) => {
+                if !run.cancel.is_cancelled() {
+                    run.error(None, error);
+                }
+                (None, true)
+            }
+        };
+        let mut jobs = self.0.lock().expect("Doctor jobs");
+        let mut status = run.status.lock().expect("Doctor run status");
+        status.phase = if run.cancel.is_cancelled() {
+            Phase::Cancelled
+        } else if failed {
+            Phase::Failed
+        } else if status.planned != 0
+            && let Some(plan) = plan.take()
+        {
+            let job = jobs.by_scope.get_mut(&watch).expect("running Doctor job");
+            job.plan = Some(Arc::new(plan));
+            Phase::Review
+        } else {
+            Phase::Complete
+        };
+        status.stopping = false;
+        if !status.phase.is_open() {
+            jobs.open.remove(&status.id);
         }
         true
+    }
+}
+
+async fn analyze(
+    root: PathBuf,
+    store: &Store,
+    watch: Option<i64>,
+    options: Options,
+    run: Run,
+) -> Result<plan::Plan> {
+    let selected = match watch {
+        Some(id) => {
+            let tracks = tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => return Err(Cancelled.into()),
+                tracks = store.tracks(id, false) => tracks?,
+            };
+            Some(tracks.into_iter().filter_map(|track| track.path).collect())
+        }
+        None => None,
+    };
+    tokio::task::spawn_blocking(move || plan::analyze(&root, options, &run, selected)).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopping_queued_work_keeps_other_scopes_in_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path()).await?;
+        let settings = DownloadSettings::new("mp3", crate::settings::DEFAULT_LAYOUT.into())?;
+        let library = Library::new(temp.path().join("music"), settings)?;
+        let mut catalog = Catalog::new()?;
+        let doctor = Doctor::default();
+        let options = Options::new("keep", "", String::new(), false, false, false, false)?;
+        let first = doctor.queue_analysis(options.clone(), Some(1), "Artist".into())?;
+        let stopped = doctor.queue_analysis(options.clone(), Some(2), "Album".into())?;
+        let last = doctor.queue_analysis(options.clone(), None, "Full library".into())?;
+        assert!(
+            doctor
+                .queue_analysis(options, Some(1), "Artist".into())
+                .is_err()
+        );
+
+        assert!(doctor.stop(stopped.id));
+        assert!(doctor.scoped_status(Some(2)).phase == Phase::Cancelled);
+        assert_eq!(
+            doctor
+                .open_runs()
+                .iter()
+                .map(|run| run.id)
+                .collect::<Vec<_>>(),
+            [first.id, last.id]
+        );
+
+        assert!(doctor.run_next(&library, &mut catalog, &store).await);
+        assert!(doctor.scoped_status(Some(1)).phase == Phase::Complete);
+        assert!(doctor.scoped_status(None).phase == Phase::QueuedAnalysis);
+        assert!(doctor.run_next(&library, &mut catalog, &store).await);
+        assert!(doctor.scoped_status(None).phase == Phase::Complete);
+        assert!(!doctor.run_next(&library, &mut catalog, &store).await);
+        assert!(doctor.open_runs().is_empty());
+        Ok(())
     }
 }

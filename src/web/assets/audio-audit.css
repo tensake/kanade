@@ -90,6 +90,10 @@ body { margin: 0; }
 .app .settings-panel .ak-theme-card:has(:checked) { background: var(--ak-accent-soft); }
 [data-theme-error] { color: var(--ak-danger); }
 .downloads-form { max-inline-size: 39rem; }
+.download-cookies { max-inline-size: 39rem; margin-block-start: 2rem; }
+.download-cookies p { margin: 0; }
+.download-cookies summary { cursor: pointer; }
+.download-cookies input[type="file"] { padding: .65rem; }
 .format-field { margin: 0; padding: 0; border: 0; }
 .format-field legend { font-weight: 650; margin-block-end: .45rem; }
 .format-option { display: inline-flex; align-items: center; gap: .45rem; min-block-size: 3rem; padding-inline: .75rem; background: var(--ak-surface); border-radius: var(--ak-radius); cursor: pointer; }
@@ -146,6 +150,16 @@ body { margin: 0; }
 }
 .app .watch-source { display: inline-flex; align-items: center; gap: .35rem; color: #f0f2ff; font-size: .88rem; }
 .watch-source svg { inline-size: .9rem; block-size: .9rem; }
+.watch-hero-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block-start: .85rem; }
+.app .watch-hero-actions .ak-button {
+    --ak-button-bg: #fff;
+    --ak-button-text: #000;
+    border-radius: 999px;
+    inline-size: 8.5rem;
+    min-block-size: 2.25rem;
+    padding: .35rem .65rem;
+    white-space: nowrap;
+}
 
 .track-rows { margin: 0; padding: 0; list-style: none; }
 .track-rows[data-kind="Artist"] {
@@ -200,6 +214,8 @@ body { margin: 0; }
     gap: clamp(.4rem, 2vw, 1rem);
     margin: 0;
 }
+.library-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 35rem) { .library-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .library-stats > div {
     padding: clamp(.65rem, 2vw, 1.3rem);
     border-radius: var(--ak-radius);
@@ -208,16 +224,87 @@ body { margin: 0; }
 .library-stats dt, .doctor-summary dt, .doctor-muted { color: var(--ak-muted); font-size: .875rem; }
 .library-stats dd, .doctor-summary dd { margin: .1rem 0 0; font-weight: 700; font-variant-numeric: tabular-nums; }
 .library-stats dd { font-size: clamp(1.35rem, 4vw, 2.5rem); }
-.doctor-section { margin-block-start: 1.5rem; }
-.doctor-intro { margin-block: 0 1rem; color: var(--ak-muted); }
+.library-stats .ak-counter-visible { white-space: normal; }
+.library-watches { margin-block-start: 2rem; }
+.library-watch-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 8.5rem), 1fr));
+    gap: 1rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+.app .library-watch-card { display: grid; gap: .25rem; color: var(--ak-text); }
+.library-watch-cover {
+    aspect-ratio: 1;
+    overflow: hidden;
+    margin-block-end: .2rem;
+    border-radius: var(--ak-radius);
+    background: linear-gradient(145deg, var(--ak-accent-soft), var(--ak-surface));
+}
+.library-watch-cover[data-kind="Artist"] { border-radius: 50%; }
+.library-watch-cover img { display: block; inline-size: 100%; block-size: 100%; object-fit: cover; }
+.library-watch-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font-weight: 650;
+}
+.library-watch-kind { color: var(--ak-muted); font-size: .8rem; }
+.library-watchlist-link, .doctor-resume { display: inline-block; margin-block-start: .9rem; }
+.doctor-scope { max-inline-size: 28rem; }
+.app .ak-section.doctor-surface {
+    padding: clamp(.9rem, 2.6vw, 1.5rem);
+    background: var(--ak-surface);
+}
+.doctor-intro { margin-block: 1rem; color: var(--ak-muted); }
 .doctor-fields { border: 0; padding: 0; margin: 0; min-inline-size: 0; display: grid; gap: 1rem; }
+.doctor-fields > * + * { border-block-start: 1px solid var(--ak-border); padding-block-start: 1rem; }
 .doctor-formats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; align-items: start; }
 .doctor-options { display: flex; flex-wrap: wrap; gap: 0 1rem; }
-.doctor-job { border-top: 1px solid var(--ak-border); padding-block-start: 1rem; margin-block-start: 1.25rem; overflow-wrap: anywhere; }
-.doctor-job h3, .doctor-job p { margin: 0; }
-.doctor-job [data-doctor-progress-caption], .doctor-job [data-doctor-quarantine] { margin-block: .5rem; }
+.app .ak-section.doctor-job {
+    margin-block-start: 1rem;
+    background: color-mix(in srgb, var(--ak-surface) 70%, var(--ak-subtle));
+    overflow-wrap: anywhere;
+}
+.doctor-job h2, .doctor-job h3, .doctor-job p { margin: 0; }
+.doctor-job h2 { font-size: 1.125rem; }
+.doctor-job [data-doctor-progress-caption] { margin-block: .5rem; }
 .doctor-job ul { margin-block: .5rem 0; padding-inline-start: 1.25rem; }
-.doctor-section [data-doctor-error] { margin-block-start: .75rem; }
+.doctor-confirm { display: grid; justify-items: start; gap: .75rem; }
+.app .doctor-optimize { padding: .55rem 1rem; }
+.doctor-quarantine { display: grid; gap: .45rem; inline-size: 100%; }
+.doctor-duplicate-scroll {
+    block-size: 10rem;
+    overflow: auto;
+    overscroll-behavior-y: contain;
+    padding: .5rem .75rem;
+    border: 1px solid var(--ak-border);
+    border-radius: var(--ak-radius);
+}
+.doctor-duplicate-scroll ul { margin: 0; }
+.doctor-duplicate-scroll li { padding-block: .2rem; }
+.doctor-controls [data-doctor-error] { margin-block-start: .75rem; }
+.doctor-runs { margin-block-start: 2rem; }
+.doctor-run-list { display: grid; gap: .65rem; margin: 0; padding: 0; list-style: none; }
+.doctor-run-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    padding: .65rem clamp(.7rem, 2.5vw, 1.15rem);
+    border-radius: var(--ak-radius);
+    background: var(--ak-surface);
+}
+.doctor-run-detail { min-inline-size: 0; overflow-wrap: anywhere; }
+.app .doctor-run-link { color: var(--ak-text); font-weight: 650; }
+.doctor-run-status { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .55rem; margin-block-start: .2rem; }
+.app .doctor-run-stop { flex: none; inline-size: 2.75rem; }
+.doctor-run-stop :is([data-stop-icon], [data-confirm-icon]) { line-height: 0; }
+.doctor-run-stop:not([data-armed]) [data-confirm-icon], .doctor-run-stop[data-armed] [data-stop-icon] { display: none; }
+.app .doctor-run-stop[data-armed] { --ak-button-text: var(--ak-danger); }
 .doctor-indeterminate .ak-progress-fill { --ak-progress-value: 30%; animation: doctor-progress 1.25s ease-in-out infinite alternate; }
 @keyframes doctor-progress { from { transform: translateX(0); } to { transform: translateX(230%); } }
 @media (prefers-reduced-motion: reduce) { .doctor-indeterminate .ak-progress-fill { animation: none; } }

@@ -1,4 +1,6 @@
+mod cookies;
 mod doctor;
+mod library;
 mod watch;
 
 use std::{path::PathBuf, sync::Arc};
@@ -20,6 +22,7 @@ use tokio::sync::Notify;
 
 use crate::{
     catalog::source::Source,
+    cookies::{MAX_COOKIE_BYTES, YouTubeCookies},
     settings::{AudioFormat, DownloadSettings, SidecarSettings},
     store::{PAGE_SIZE, Store, Watch},
 };
@@ -30,6 +33,7 @@ pub struct App {
     pub wake: Arc<Notify>,
     pub music_root: PathBuf,
     pub doctor: crate::worker::doctor::Doctor,
+    pub cookies: YouTubeCookies,
 }
 
 #[derive(Deserialize)]
@@ -75,22 +79,31 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
 
 pub fn router(state: App) -> Router {
     Router::new()
-        .route("/", get(doctor::library))
-        .route("/library/overview", get(doctor::overview))
+        .route("/", get(library::page_view))
+        .route("/library/overview", get(library::overview))
+        .route("/doctor", get(doctor::page_view))
+        .route("/doctor/runs", get(doctor::runs))
+        .route("/doctor/runs/{id}/stop", post(doctor::stop))
         .route("/library/doctor", get(doctor::status).post(doctor::analyze))
+        .route("/library/doctor/duplicates", get(doctor::duplicates))
         .route("/library/doctor/optimize", post(doctor::optimize))
         .route("/watches", get(dashboard))
         .route("/watch-status", get(watch_status))
         .route("/watches/{id}", get(watch::detail))
         .route("/watches/{id}/tracks", get(watch::statuses))
+        .route("/watches/{id}/tracks/download", post(watch::download_all))
         .route(
             "/watches/{id}/tracks/{track}/download",
             post(watch::download),
         )
-        .route("/settings", get(settings))
+        .route("/settings", get(downloads))
         .route("/settings/downloads", get(downloads).post(save_downloads))
+        .route("/settings/appearance", get(appearance))
         .route("/settings/theme", post(save_theme))
-        .route("/appearance", get(|| async { Redirect::to("/settings") }))
+        .route(
+            "/appearance",
+            get(|| async { Redirect::to("/settings/appearance") }),
+        )
         .route("/add", post(add_watch))
         .route("/edit/{id}", get(edit_page).post(edit_watch))
         .route("/remove/{id}", post(remove_watch))
@@ -126,6 +139,11 @@ pub fn router(state: App) -> Router {
         )
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .layer(DefaultBodyLimit::max(8 * 1024))
+        .route(
+            "/settings/downloads/cookies",
+            post(cookies::import).layer(DefaultBodyLimit::max(MAX_COOKIE_BYTES + 8 * 1024)),
+        )
+        .route("/settings/downloads/cookies/remove", post(cookies::remove))
         .with_state(state)
 }
 
@@ -172,6 +190,7 @@ const CLOSE: &str = "m6 6 12 12M18 6 6 18";
 const REMOVE: &str = "M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 10v7m4-7v7";
 const LINK_OUT: &str = "M13 5h6v6m0-6-8 8m7 0v6H5V6h6";
 const DOWNLOAD: &str = "M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4";
+const DOCTOR: &str = "M12 8v8m-4-4h8M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z";
 const PALETTE: &str = "M12 3a9 9 0 1 0 0 18h1.3a1.7 1.7 0 0 0 1-3.1 1.5 1.5 0 0 1 .9-2.7H18c2 0 3-1.7 3-4a9 9 0 0 0-9-8ZM7 12h.01M9 7.5h.01m5-.5h.01m3.5 4h.01";
 
 fn page(
@@ -182,6 +201,7 @@ fn page(
 ) -> Html<String> {
     let nav = vec![
         NavItem::new("library", "Library", "/"),
+        NavItem::new("doctor", "Doctor", "/doctor"),
         NavItem::new("watches", "Watchlist", "/watches"),
         NavItem::new("settings", "Settings", "/settings"),
     ];
@@ -250,6 +270,14 @@ fn watch_name(watch: &Watch) -> String {
     }
 }
 
+fn watch_kind(source: Option<&Source>) -> &'static str {
+    match source {
+        Some(Source::Artist(_) | Source::Handle(_)) => "Artist",
+        Some(Source::Album(_) | Source::Playlist(_)) => "Album",
+        None => "Watch",
+    }
+}
+
 fn watch_state(phase: &str) -> (&'static str, Tone, &'static str) {
     match phase {
         "running" => ("Scanning", Tone::Info, "info"),
@@ -312,11 +340,7 @@ fn WatchCard(watch: Watch) -> impl IntoView {
         String::new()
     };
     let source = Source::parse(&watch.url).ok();
-    let kind = match &source {
-        Some(Source::Artist(_) | Source::Handle(_)) => "Artist",
-        Some(Source::Album(_) | Source::Playlist(_)) => "Album",
-        None => "Watch",
-    };
+    let kind = watch_kind(source.as_ref());
     let dialog_id = format!("edit-watch-{id}");
     let heading_id = format!("edit-heading-{id}");
     let labelled_by = heading_id.clone();
@@ -467,9 +491,10 @@ fn settings_page(
     content: impl IntoView + 'static,
 ) -> Html<String> {
     let nav = vec![
-        NavItem::new("appearance", "Appearance", "/settings").with_icon(|| icon(PALETTE).run()),
         NavItem::new("downloads", "Downloads", "/settings/downloads")
             .with_icon(|| icon(DOWNLOAD).run()),
+        NavItem::new("appearance", "Appearance", "/settings/appearance")
+            .with_icon(|| icon(PALETTE).run()),
     ];
     page(
         theme,
@@ -487,7 +512,7 @@ fn settings_page(
     )
 }
 
-async fn settings(headers: HeaderMap) -> Html<String> {
+async fn appearance(headers: HeaderMap) -> Html<String> {
     let theme = theme(&headers);
     let schemes = serde_json::to_string(
         &ThemeId::ALL
@@ -514,6 +539,8 @@ fn download_page(
     theme: ThemeId,
     form: DownloadsForm,
     feedback: Option<(Tone, String)>,
+    cookies_imported: bool,
+    cookie_feedback: Option<(Tone, &'static str)>,
 ) -> Html<String> {
     let sidecars = form.sidecars();
     Owner::new().with(|| {
@@ -556,6 +583,7 @@ fn download_page(
                         <Button kind=ButtonType::Submit icon=icon(SAVE)>"Save download settings"</Button>
                     </div>
                 </form>
+                <cookies::CookieSettings imported=cookies_imported feedback=cookie_feedback />
             </Section>
         })
     })
@@ -564,6 +592,7 @@ fn download_page(
 #[derive(Deserialize)]
 struct DownloadQuery {
     saved: Option<String>,
+    cookies: Option<String>,
 }
 
 async fn downloads(
@@ -572,6 +601,21 @@ async fn downloads(
     headers: HeaderMap,
 ) -> Response {
     let theme = theme(&headers);
+    let cookies_imported = match app.cookies.imported().await {
+        Ok(imported) => imported,
+        Err(error) => return internal_error(error.into(), theme),
+    };
+    let cookie_feedback = match query.cookies.as_deref() {
+        Some("imported") if cookies_imported => {
+            Some((Tone::Success, "YouTube cookie file imported."))
+        }
+        Some("removed") if !cookies_imported => Some((Tone::Success, "YouTube cookies removed.")),
+        Some("invalid") => Some((
+            Tone::Danger,
+            "Choose a Netscape cookies.txt export containing only YouTube cookies for youtube.com, up to 128 KiB.",
+        )),
+        _ => None,
+    };
     match app.store.download_settings().await {
         Ok(settings) => {
             let feedback = (query.saved.as_deref() == Some("1"))
@@ -585,6 +629,8 @@ async fn downloads(
                     lyrics: settings.sidecars.lyrics.then(|| "on".into()),
                 },
                 feedback,
+                cookies_imported,
+                cookie_feedback,
             )
             .into_response()
         }
@@ -604,9 +650,19 @@ async fn save_downloads(
     let mut settings = match DownloadSettings::new(&form.format, form.layout.clone()) {
         Ok(settings) => settings,
         Err(error) => {
+            let imported = match app.cookies.imported().await {
+                Ok(imported) => imported,
+                Err(error) => return internal_error(error.into(), theme),
+            };
             return (
                 StatusCode::BAD_REQUEST,
-                download_page(theme, form, Some((Tone::Danger, error.to_string()))),
+                download_page(
+                    theme,
+                    form,
+                    Some((Tone::Danger, error.to_string())),
+                    imported,
+                    None,
+                ),
             )
                 .into_response();
         }
@@ -645,7 +701,7 @@ async fn save_theme(headers: HeaderMap, Form(form): Form<ThemeForm>) -> Response
     {
         StatusCode::NO_CONTENT.into_response()
     } else {
-        Redirect::to("/settings").into_response()
+        Redirect::to("/settings/appearance").into_response()
     };
     response.headers_mut().insert(
         header::SET_COOKIE,

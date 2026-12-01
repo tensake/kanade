@@ -1,6 +1,6 @@
 mod tracks;
 
-pub(crate) use tracks::{DownloadTrack, WatchTrack};
+pub(crate) use tracks::{AUTOMATIC_DOWNLOADING, AUTOMATIC_QUEUED, DownloadTrack, WatchTrack};
 
 use std::{
     collections::BTreeMap,
@@ -204,7 +204,7 @@ impl Store {
                 )?;
                 tx.pragma_update(None, "user_version", 7)?;
             }
-            tx.execute("UPDATE watch_tracks SET job=1 WHERE job=2", [])?;
+            tx.execute("UPDATE watch_tracks SET job=CASE WHEN job=2 THEN 1 ELSE 0 END WHERE job IN (2, ?1, ?2)", [AUTOMATIC_QUEUED, AUTOMATIC_DOWNLOADING])?;
             tx.execute(
                 "UPDATE watches SET phase=CASE WHEN enabled=1 THEN 'queued' ELSE 'paused' END,
                     status=CASE WHEN enabled=1 THEN 'Queued after restart' ELSE 'Paused' END, next_scan=0
@@ -214,6 +214,10 @@ impl Store {
             if version < 8 {
                 tx.execute_batch("CREATE INDEX installed_tracks_path ON installed_tracks(path);")?;
                 tx.pragma_update(None, "user_version", 8)?;
+            }
+            if version < 9 {
+                tx.execute_batch("CREATE INDEX watch_tracks_automatic_queue ON watch_tracks(watch_id, id) WHERE job=3;")?;
+                tx.pragma_update(None, "user_version", 9)?;
             }
             tx.commit()?;
             Ok(())
@@ -264,6 +268,19 @@ impl Store {
                 ))?
                 .query_map(params![after, PAGE_SIZE + 1], row)?
                 .collect::<Result<Vec<_>, _>>()
+            })
+            .await?)
+    }
+
+    pub async fn watches(&self) -> Result<Vec<Watch>> {
+        Ok(self
+            .0
+            .call(|db| -> tokio_rusqlite::rusqlite::Result<_> {
+                db.prepare(&format!(
+                    "SELECT {COLUMNS}, NULL, 0 FROM watches ORDER BY id"
+                ))?
+                .query_map([], row)?
+                .collect()
             })
             .await?)
     }
@@ -372,8 +389,13 @@ impl Store {
         };
         let (songs, albums) = result.counts.unzip();
         self.0
-            .call(move |db| {
-                db.execute(
+            .call(move |db| -> tokio_rusqlite::rusqlite::Result<()> {
+                let tx = db.transaction()?;
+                tx.execute(
+                    "UPDATE watch_tracks SET job=0 WHERE watch_id=?1 AND job IN (?2, ?3)",
+                    params![watch.id, AUTOMATIC_QUEUED, AUTOMATIC_DOWNLOADING],
+                )?;
+                tx.execute(
                     "UPDATE watches SET status=?, phase=?, next_scan=CASE WHEN ? THEN next_scan ELSE ? END,
                         source_name=coalesce(?, source_name), baseline=coalesce(?, baseline),
                         artwork=coalesce(?, artwork),
@@ -392,7 +414,8 @@ impl Store {
                         watch.id,
                         watch.revision
                     ],
-                )
+                )?;
+                tx.commit()
             })
             .await?;
         Ok(())

@@ -11,6 +11,9 @@ use crate::catalog::{Album, Credit, Track};
 
 use super::{Store, Watch};
 
+pub(crate) const AUTOMATIC_QUEUED: i64 = 3;
+pub(crate) const AUTOMATIC_DOWNLOADING: i64 = 4;
+
 #[derive(Deserialize, Serialize)]
 pub struct DownloadTrack {
     pub album: Album,
@@ -32,6 +35,16 @@ pub struct WatchTrack {
     pub available: bool,
     pub job: i64,
     pub error: Option<String>,
+}
+
+fn is_installed(path: Option<&Path>) -> bool {
+    path.is_some_and(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+}
+
+impl WatchTrack {
+    pub fn installed(&self) -> bool {
+        is_installed(self.path.as_deref())
+    }
 }
 
 fn row(row: &Row) -> tokio_rusqlite::rusqlite::Result<WatchTrack> {
@@ -94,6 +107,7 @@ impl Store {
         watch: &Watch,
         key: String,
         item: &DownloadTrack,
+        auto_download: bool,
     ) -> Result<bool> {
         let (watch_id, revision) = (watch.id, watch.revision);
         let (title, album, position, available) = (
@@ -104,11 +118,16 @@ impl Store {
         );
         let payload = serde_json::to_string(item)?;
         Ok(self.0.call(move |db| {
-            db.execute("INSERT INTO watch_tracks(watch_id, track_key, title, album, position, available, payload)
-                SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM watches WHERE id=? AND revision=?)
+            db.execute("INSERT INTO watch_tracks(watch_id, track_key, title, album, position, available, payload, job)
+                SELECT ?1,?2,?3,?4,?5,?6,?7,
+                    CASE WHEN ?8 AND NOT EXISTS(SELECT 1 FROM installed_tracks WHERE track_key=?2) THEN ?9 ELSE 0 END
+                WHERE EXISTS(SELECT 1 FROM watches WHERE id=?1 AND revision=?10)
                 ON CONFLICT(watch_id, track_key) DO UPDATE SET title=excluded.title, album=excluded.album,
-                    position=excluded.position, available=excluded.available, payload=excluded.payload",
-                params![watch_id, key, title, album, position, available, payload, watch_id, revision])
+                    position=excluded.position, available=excluded.available, payload=excluded.payload,
+                    job=CASE WHEN excluded.job=?9 THEN excluded.job ELSE watch_tracks.job END,
+                    error=CASE WHEN excluded.job=?9 THEN NULL ELSE watch_tracks.error END",
+                params![watch_id, key, title, album, position, available, payload, auto_download, AUTOMATIC_QUEUED, revision],
+            )
         }).await? != 0)
     }
 
@@ -190,32 +209,41 @@ impl Store {
             .transpose()?)
     }
 
-    pub async fn installed_before(&self, key: &str) -> Result<bool> {
-        let key = key.to_owned();
-        Ok(self
-            .0
-            .call(move |db| {
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM installed_tracks WHERE track_key=?)",
-                    [key],
-                    |row| row.get(0),
-                )
-            })
-            .await?)
-    }
-
     pub async fn queue_track(&self, watch: i64, track: i64) -> Result<bool> {
         Ok(self
             .0
             .call(move |db| {
                 db.execute(
-                    "UPDATE watch_tracks SET job=CASE WHEN job=2 THEN 2 ELSE 1 END, error=NULL
+                    "UPDATE watch_tracks SET job=CASE WHEN job=0 THEN 1 ELSE job END,
+                        error=CASE WHEN job=0 THEN NULL ELSE error END
             WHERE id=? AND watch_id=? AND available=1",
                     params![track, watch],
                 )
             })
             .await?
             != 0)
+    }
+
+    pub async fn queue_watch_tracks(&self, watch: i64) -> Result<usize> {
+        Ok(self.0.call(move |db| {
+            let tx = db.transaction()?;
+            let tracks: Vec<(i64, Option<String>)> = tx.prepare(
+                "SELECT t.id, i.path FROM watch_tracks t LEFT JOIN installed_tracks i USING(track_key)
+                 WHERE t.watch_id=?1 AND t.available=1 AND t.job=0"
+            )?.query_map([watch], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<tokio_rusqlite::rusqlite::Result<_>>()?;
+            let mut count = 0;
+            {
+                let mut queue = tx.prepare("UPDATE watch_tracks SET job=1, error=NULL WHERE id=?1")?;
+                for (id, path) in tracks {
+                    if !is_installed(path.as_deref().map(Path::new)) {
+                        count += queue.execute([id])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok::<_, tokio_rusqlite::rusqlite::Error>(count)
+        }).await?)
     }
 
     pub async fn claim_track(&self) -> Result<Option<(i64, String, String)>> {
@@ -234,6 +262,27 @@ impl Store {
             .await?)
     }
 
+    pub async fn claim_automatic_track(
+        &self,
+        watch: &Watch,
+    ) -> Result<Option<(i64, String, String, String)>> {
+        let (id, revision) = (watch.id, watch.revision);
+        Ok(self
+            .0
+            .call(move |db| {
+                db.query_row(
+                    "UPDATE watch_tracks SET job=?3 WHERE id=(
+                    SELECT id FROM watch_tracks WHERE watch_id=?1 AND job=3 ORDER BY id LIMIT 1
+                ) AND EXISTS(SELECT 1 FROM watches WHERE id=?1 AND revision=?2 AND phase='running')
+                RETURNING id,track_key,payload,title",
+                    params![id, revision, AUTOMATIC_DOWNLOADING],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+            })
+            .await?)
+    }
+
     pub async fn finish_track(&self, id: i64, error: Option<String>) -> Result<()> {
         self.0
             .call(move |db| {
@@ -243,6 +292,110 @@ impl Store {
                 )
             })
             .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn automatic_download_reserves_the_track_and_recovers_on_restart() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path()).await?;
+        store
+            .save(
+                None,
+                "Album".into(),
+                "https://music.youtube.com/playlist?list=OLAK5uy_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .into(),
+                true,
+                false,
+            )
+            .await?;
+        let watch = store.claim().await?.expect("watch ready to scan");
+        let item = DownloadTrack {
+            album: Album {
+                title: "Album".into(),
+                artists: vec![],
+                tracks: vec![],
+                cover: None,
+                thumbnail: None,
+            },
+            track: Track {
+                video: "fixture0001".into(),
+                title: "Song".into(),
+                artists: vec![],
+                available: true,
+                duration: None,
+            },
+            artists: vec![],
+            number: 1,
+        };
+
+        assert!(
+            store
+                .observe_track(&watch, "first".into(), &item, true)
+                .await?
+        );
+        assert!(
+            store
+                .observe_track(&watch, "second".into(), &item, true)
+                .await?
+        );
+        let queued = store.tracks(watch.id, false).await?;
+        assert_eq!(
+            queued.iter().map(|track| track.job).collect::<Vec<_>>(),
+            [AUTOMATIC_QUEUED; 2]
+        );
+        assert!(store.queue_track(watch.id, queued[0].id).await?);
+        assert_eq!(store.queue_watch_tracks(watch.id).await?, 0);
+        assert!(store.claim_track().await?.is_none());
+
+        let (first, _, _, _) = store
+            .claim_automatic_track(&watch)
+            .await?
+            .expect("first download");
+        assert_eq!(first, queued[0].id);
+        let active = store.tracks(watch.id, false).await?;
+        assert_eq!(
+            active.iter().map(|track| track.job).collect::<Vec<_>>(),
+            [AUTOMATIC_DOWNLOADING, AUTOMATIC_QUEUED]
+        );
+
+        store
+            .finish_track(first, Some("Download failed".into()))
+            .await?;
+        let tracks = store.tracks(watch.id, false).await?;
+        assert_eq!(tracks[0].job, 0);
+        assert_eq!(tracks[0].error.as_deref(), Some("Download failed"));
+
+        let installed = directory.path().join("Song.flac");
+        std::fs::write(&installed, b"fixture")?;
+        store.remember_install("first", Some(&installed)).await?;
+        assert!(
+            store
+                .observe_track(&watch, "first".into(), &item, true)
+                .await?
+        );
+        let (second, _, _, _) = store
+            .claim_automatic_track(&watch)
+            .await?
+            .expect("second download");
+        assert_eq!(second, queued[1].id);
+        assert!(
+            store
+                .observe_track(&watch, "third".into(), &item, true)
+                .await?
+        );
+        drop(store);
+
+        let reopened = Store::open(directory.path()).await?;
+        let recovered = reopened.tracks(watch.id, false).await?;
+        assert!(recovered[0].installed());
+        assert!(recovered.iter().all(|track| track.job == 0));
+        assert!(reopened.claim_track().await?.is_none());
         Ok(())
     }
 }
