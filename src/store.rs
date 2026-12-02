@@ -1,6 +1,10 @@
+mod doctor;
 mod tracks;
+mod usage;
 
+pub(crate) use doctor::SidecarRetries;
 pub(crate) use tracks::{AUTOMATIC_DOWNLOADING, AUTOMATIC_QUEUED, DownloadTrack, WatchTrack};
+pub(crate) use usage::StorageTotals;
 
 use std::{
     collections::BTreeMap,
@@ -251,6 +255,27 @@ impl Store {
                 ))?;
                 tx.pragma_update(None, "user_version", 11)?;
             }
+            if version < 12 {
+                tx.execute_batch(
+                    "CREATE TABLE doctor_sidecar_retries (
+                        path BLOB PRIMARY KEY,
+                        stamp BLOB NOT NULL,
+                        cover_until INTEGER NOT NULL,
+                        lyrics_until INTEGER NOT NULL
+                    );",
+                )?;
+                tx.pragma_update(None, "user_version", 12)?;
+            }
+            if version < 13 {
+                tx.execute_batch(
+                    "CREATE TABLE library_storage_history (
+                        day INTEGER PRIMARY KEY,
+                        bytes INTEGER NOT NULL CHECK(bytes >= 0),
+                        songs INTEGER NOT NULL CHECK(songs >= 0)
+                    );",
+                )?;
+                tx.pragma_update(None, "user_version", 13)?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -483,6 +508,8 @@ mod tests {
             db.execute_batch(
                 "PRAGMA user_version=9;
                  ALTER TABLE watches DROP COLUMN interval_minutes;
+                 DROP TABLE doctor_sidecar_retries;
+                 DROP TABLE library_storage_history;
                  INSERT INTO watches(id,label,url,enabled,status,phase,catalog_ready,next_scan)
                  VALUES
                      (1,'Old artist','https://music.youtube.com/@Chenomio',1,'Ready','complete',1,9999999999),

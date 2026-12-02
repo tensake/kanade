@@ -21,7 +21,7 @@ use tokio::{process::Command, time::timeout};
 use super::{
     Cancelled, Options, Run,
     plan::{Plan, Song, Stamp, TrackPlan},
-    refine::{CoverCache, Updates, refine, save_lyrics, upgrade_folder_cover},
+    refine::{CoverCache, Updates, folder_cover_path, refine, save_lyrics, upgrade_folder_cover},
 };
 use crate::{
     catalog::Catalog,
@@ -123,18 +123,7 @@ async fn check_streams(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn fingerprint(path: &Path, run: &Run) -> Result<String> {
-    // analyze runs on a blocking thread so its file scan cannot starve HTTP requests.
-    tokio::runtime::Handle::current().block_on(async {
-        tokio::select! {
-            biased;
-            _ = run.cancel.cancelled() => Err(Cancelled.into()),
-            result = fingerprint_audio(path) => result,
-        }
-    })
-}
-
-async fn fingerprint_audio(path: &Path) -> Result<String> {
+pub(super) async fn fingerprint(path: &Path) -> Result<String> {
     check_streams(path).await?;
     let mut command = ffmpeg(path);
     command.args([
@@ -576,6 +565,53 @@ fn verify_stamp(path: &Path, stamp: &Stamp) -> Result<()> {
     Ok(())
 }
 
+fn quarantine_orphaned_covers(
+    source: &Path,
+    destination: &Path,
+    files: &mut Vec<(PathBuf, Stamp)>,
+) -> Result<()> {
+    ensure!(source.canonicalize()? == source, "Duplicate folder changed");
+    let mut covers = Vec::new();
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        // Artwork may still belong to another song or a release in a subfolder.
+        if kind.is_dir() || kind.is_symlink() || audio_path(&path) {
+            return Ok(());
+        }
+        if kind.is_file() && folder_cover_path(&path) {
+            covers.push((path, entry.file_name()));
+        }
+    }
+    covers.sort_unstable();
+    for (path, name) in covers {
+        let stamp = Stamp::read(&path)?;
+        verify_stamp(&path, &stamp)?;
+        let quarantined = destination.join(name);
+        publish_move(&path, &quarantined)?;
+        let stamp = Stamp::read(&quarantined)?;
+        // Keep the audio last so the review displays it first and removes it last.
+        files.push((quarantined, stamp));
+    }
+    Ok(())
+}
+
+fn prune_duplicate_folders(root: &Path, folder: &Path) -> Result<()> {
+    for directory in folder.ancestors().take_while(|path| *path != root) {
+        ensure!(
+            directory.starts_with(root) && directory.canonicalize()? == directory,
+            "Duplicate folder changed"
+        );
+        match fs::remove_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 async fn quarantine(
     root: &Path,
     song: &Song,
@@ -585,6 +621,7 @@ async fn quarantine(
     run: &Run,
 ) -> Result<QuarantinedSong> {
     song.verify()?;
+    let source_folder = song.path.parent().context("Missing duplicate folder")?;
     let folder = root.join(DUPLICATES);
     music_directory(root, &folder)?;
     let staging = tempfile::Builder::new()
@@ -614,6 +651,20 @@ async fn quarantine(
         );
     }
     finish_move(&song.path, keeper, sidecars, store, run).await;
+    if source_folder != root {
+        if let Err(error) = quarantine_orphaned_covers(source_folder, parent, &mut files) {
+            run.error(
+                Some(source_folder),
+                error.context("Quarantine leftover covers"),
+            );
+        }
+        if let Err(error) = prune_duplicate_folders(root, source_folder) {
+            run.error(
+                Some(source_folder),
+                error.context("Remove empty duplicate folders"),
+            );
+        }
+    }
     files.push((destination, stamp));
     Ok(QuarantinedSong {
         keeper: keeper.to_owned(),
@@ -653,7 +704,7 @@ pub(super) async fn optimize(
             }
             continue;
         }
-        let (result, unresolved) = match item.song.verify() {
+        let (result, unresolved, cover_retry, lyrics_retry) = match item.song.verify() {
             Ok(()) => {
                 let updates = tokio::select! {
                     biased;
@@ -661,19 +712,47 @@ pub(super) async fn optimize(
                     updates = refine(item, catalog, &mut cache, store, run) => updates,
                 };
                 let unresolved = updates.unresolved;
+                let cover_retry = updates.cover_retry;
+                let lyrics_retry = updates.lyrics_retry;
                 (
                     apply(root, item, &plan.options, updates, store, run).await,
                     unresolved,
+                    cover_retry,
+                    lyrics_retry,
                 )
             }
-            Err(error) => (Err(error), false),
+            Err(error) => (Err(error), false, None, None),
         };
         match result {
             Ok(changed) => {
-                if duplicate_origins.contains(&item.song.path)
-                    && let Ok(stamp) = super::plan::Stamp::read(&item.destination)
-                {
-                    keepers.insert(&item.song.path, (&item.destination, stamp));
+                let needs_stamp = duplicate_origins.contains(&item.song.path)
+                    || cover_retry.is_some()
+                    || lyrics_retry.is_some();
+                if needs_stamp && let Ok(stamp) = Stamp::read(&item.destination) {
+                    if cover_retry.is_some() || lyrics_retry.is_some() {
+                        match serde_json::to_vec(&stamp) {
+                            Ok(key) => {
+                                if let Err(error) = store
+                                    .record_doctor_sidecar_retry(
+                                        &item.destination,
+                                        key,
+                                        cover_retry,
+                                        lyrics_retry,
+                                    )
+                                    .await
+                                {
+                                    run.error(
+                                        Some(&item.destination),
+                                        error.context("Save sidecar retry"),
+                                    );
+                                }
+                            }
+                            Err(error) => run.error(Some(&item.destination), error.into()),
+                        }
+                    }
+                    if duplicate_origins.contains(&item.song.path) {
+                        keepers.insert(&item.song.path, (&item.destination, stamp));
+                    }
                 }
                 run.update(|status| {
                     status.changed += usize::from(changed);

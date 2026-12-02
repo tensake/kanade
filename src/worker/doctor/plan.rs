@@ -2,162 +2,30 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::SystemTime,
-};
-
-use anyhow::{Context, Result, bail};
-use lofty::{
-    config::ParseOptions,
-    file::{AudioFile, TaggedFileExt},
-    picture::{PictureInformation, PictureType},
-    probe::Probe,
-    tag::{Accessor, ItemKey, Tag},
 };
 
 use crate::settings::{AudioFormat, render_layout};
+use crate::store::SidecarRetries;
+use anyhow::{Context, Result, bail};
 
-use super::{Options, Overview, Run, Status, files, refine};
+use super::{Options, Run, Status, files, refine};
 use crate::worker::{
     library::{audio_path, library_entries, normalize},
+    metadata::{AlbumKey, Counts, SongIdentity},
     sidecars::TIMED_LYRICS_EXTENSIONS,
 };
 
-type AlbumKey = (String, String);
+pub(super) use crate::worker::metadata::{Song, Stamp};
+type DuplicateKey = (AlbumKey, String, u32, u8);
 pub(super) const COVER_MIN: u32 = 600;
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct Stamp {
-    modified: SystemTime,
-    bytes: u64,
-    #[cfg(unix)]
-    inode: (u64, u64),
-}
-
-impl Stamp {
-    pub fn read(path: &Path) -> Result<Self> {
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.is_file() {
-            bail!("Expected a regular file");
-        }
-        Ok(Self {
-            modified: meta.modified()?,
-            bytes: meta.len(),
-            #[cfg(unix)]
-            inode: {
-                use std::os::unix::fs::MetadataExt;
-                (meta.dev(), meta.ino())
-            },
-        })
-    }
-}
-
-pub(super) struct Song {
-    pub path: PathBuf,
-    pub stamp: Stamp,
-    pub artists: Vec<String>,
-    pub album_artist: Option<String>,
-    pub album: Option<String>,
-    pub title: Option<String>,
-    pub duration: Option<u64>,
-    number: u32,
-    rate: Option<u32>,
-    encoder: Option<String>,
-    samples: Option<u32>,
-    channels: Option<u8>,
-    embedded_cover: u32,
-    embedded_lyrics: bool,
-    fingerprint: Option<String>,
-}
-
 impl Song {
-    fn read(path: PathBuf, read_cover: bool, read_properties: bool) -> Result<Self> {
-        let stamp = Stamp::read(&path)?;
-        let mut options = ParseOptions::new();
-        options.read_cover_art(read_cover);
-        options.read_properties(read_properties);
-        let file = Probe::open(&path)?
-            .guess_file_type()?
-            .options(options)
-            .read()
-            .context("Read audio metadata")?;
-        let tags = || file.primary_tag().into_iter().chain(file.tags());
-        let text = |accessor: fn(&Tag) -> Option<std::borrow::Cow<'_, str>>| {
-            tags()
-                .filter_map(accessor)
-                .map(|text| text.trim().to_owned())
-                .find(|value| !value.is_empty())
-        };
-        let values = |key| {
-            tags()
-                .flat_map(move |tag| tag.get_strings(key))
-                .filter(|value| !value.trim().is_empty())
-        };
-        let mut artists: Vec<_> = values(ItemKey::TrackArtists)
-            .map(str::trim)
-            .map(str::to_owned)
-            .collect();
-        if artists.is_empty() {
-            artists.extend(
-                values(ItemKey::TrackArtist)
-                    .map(str::trim)
-                    .map(str::to_owned),
-            );
-        }
-        let mut seen = HashSet::new();
-        artists.retain(|artist| seen.insert(normalize(artist)));
-        let properties = file.properties();
-        let embedded_cover = tags()
-            .flat_map(Tag::pictures)
-            .filter(|picture| {
-                matches!(
-                    picture.pic_type(),
-                    PictureType::CoverFront | PictureType::Other
-                )
-            })
-            .filter_map(|pic| PictureInformation::from_picture(pic).ok())
-            .map(|info| info.width.min(info.height))
-            .max()
-            .unwrap_or_default();
-        Ok(Self {
-            path,
-            stamp,
-            artists,
-            album_artist: values(ItemKey::AlbumArtist)
-                .next()
-                .map(|name| name.trim().to_owned()),
-            album: text(Tag::album),
-            title: text(Tag::title),
-            number: tags().find_map(Tag::track).unwrap_or(0),
-            rate: properties.audio_bitrate(),
-            encoder: values(ItemKey::EncoderSoftware)
-                .chain(values(ItemKey::EncoderSettings))
-                .find(|value| value.starts_with("Audio Audit ("))
-                .map(str::to_owned),
-            samples: properties.sample_rate(),
-            channels: properties.channels(),
-            duration: Some(properties.duration().as_secs()).filter(|&seconds| seconds > 0),
-            embedded_cover,
-            embedded_lyrics: values(ItemKey::Lyrics).next().is_some(),
-            fingerprint: None,
-        })
-    }
-
-    pub fn folder_artist(&self) -> Option<&str> {
-        self.album_artist
-            .as_deref()
-            .filter(|name| !name.eq_ignore_ascii_case("Various Artists"))
-            .or_else(|| self.artists.first().map(String::as_str))
-            .or(self.album_artist.as_deref())
-    }
-
-    pub fn album_key(&self) -> Option<AlbumKey> {
+    fn duplicate_key(&self) -> Option<DuplicateKey> {
         Some((
-            normalize(
-                self.album_artist
-                    .as_deref()
-                    .or_else(|| self.folder_artist())?,
-            ),
-            normalize(self.album.as_deref()?),
+            self.album_key()?,
+            normalize(self.title.as_deref()?),
+            self.samples?,
+            self.channels?,
         ))
     }
 
@@ -170,19 +38,6 @@ impl Song {
                 && !has_lyrics
                 && (self.artists.is_empty() || self.title.is_none() || self.duration.is_none()))
     }
-
-    pub fn cover_size(&self, folder_cover: Option<&(PathBuf, u32)>) -> u32 {
-        self.embedded_cover
-            .max(folder_cover.map_or(0, |(_, size)| *size))
-    }
-
-    pub fn verify(&self) -> Result<()> {
-        let parent = self.path.parent().context("Missing source directory")?;
-        if parent.canonicalize()? != parent || Stamp::read(&self.path)? != self.stamp {
-            bail!("File changed after analysis. Analyze the library again.");
-        }
-        Ok(())
-    }
 }
 
 pub(super) struct TrackPlan {
@@ -192,6 +47,9 @@ pub(super) struct TrackPlan {
     pub cover: bool,
     pub lyrics: bool,
     has_lyrics: bool,
+    deferred_sidecars: bool,
+    fingerprint: Option<String>,
+    duplicate_checked: bool,
     pub folder_cover: Option<(PathBuf, u32)>,
     pub duplicate_of: Option<PathBuf>,
     pub conflict: bool,
@@ -212,16 +70,71 @@ pub(super) struct Plan {
     pub tracks: Vec<TrackPlan>,
 }
 
-fn paths(
-    root: &Path,
-    run: Option<&Run>,
-    mut report: impl FnMut(walkdir::Error),
-) -> Result<Vec<PathBuf>> {
+fn fingerprint_candidates(tracks: &mut [TrackPlan], run: &Run) -> Result<()> {
+    let mut groups = HashMap::<DuplicateKey, Vec<usize>>::new();
+    for (index, item) in tracks.iter().enumerate() {
+        run.check_cancelled()?;
+        if let Some(key) = item.song.duplicate_key() {
+            groups.entry(key).or_default().push(index);
+        }
+    }
+    let mut candidates = Vec::new();
+    for indices in groups.into_values() {
+        if indices.len() == 1 {
+            tracks[indices[0]].duplicate_checked = true;
+        } else {
+            candidates.extend(indices);
+        }
+    }
+    candidates.sort_unstable();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    run.update(|status| status.duplicate_candidates = candidates.len());
+
+    // Decode only possible matches, with a fixed ceiling on concurrent FFmpeg processes.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    tokio::runtime::Handle::current().block_on(async {
+        let mut candidates = candidates.into_iter();
+        let mut active = tokio::task::JoinSet::new();
+        loop {
+            run.check_cancelled()?;
+            while active.len() < workers {
+                let Some(index) = candidates.next() else {
+                    break;
+                };
+                let path = tracks[index].song.path.clone();
+                active.spawn(async move { (index, files::fingerprint(&path).await) });
+            }
+            let finished = tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => return Err(super::Cancelled.into()),
+                finished = active.join_next() => finished,
+            };
+            let Some(finished) = finished else { break };
+            let (index, result) = finished?;
+            match result {
+                Ok(hash) => {
+                    tracks[index].fingerprint = Some(hash);
+                    tracks[index].duplicate_checked = true;
+                }
+                Err(error) => run.error(
+                    Some(&tracks[index].song.path),
+                    error.context("Inspect audio for duplicates"),
+                ),
+            }
+            run.update(|status| status.fingerprinted += 1);
+        }
+        Ok(())
+    })
+}
+
+fn paths(root: &Path, run: &Run, mut report: impl FnMut(walkdir::Error)) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in library_entries(root) {
-        if let Some(run) = run {
-            run.check_cancelled()?;
-        }
+        run.check_cancelled()?;
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if error.depth() > 0 => {
@@ -236,43 +149,6 @@ fn paths(
     }
     paths.sort_unstable();
     Ok(paths)
-}
-
-#[derive(Default)]
-struct Counts {
-    albums: HashSet<AlbumKey>,
-    artists: HashSet<String>,
-}
-
-impl Counts {
-    fn add(&mut self, song: &Song) {
-        self.albums.extend(song.album_key());
-        self.artists
-            .extend(song.artists.iter().map(|name| normalize(name)));
-        if song.artists.is_empty() {
-            self.artists
-                .extend(song.album_artist.as_deref().map(normalize));
-        }
-    }
-}
-
-pub(super) fn overview(root: &Path) -> Result<Overview> {
-    let mut unreadable = 0;
-    let paths = paths(root, None, |_| unreadable += 1)?;
-    let mut counts = Counts::default();
-    let songs = paths.len();
-    for path in paths {
-        match Song::read(path, false, false) {
-            Ok(song) => counts.add(&song),
-            Err(_) => unreadable += 1,
-        }
-    }
-    Ok(Overview {
-        songs,
-        albums: counts.albums.len(),
-        artists: counts.artists.len(),
-        unreadable,
-    })
 }
 
 fn destination(root: &Path, options: &Options, song: &Song) -> Result<PathBuf> {
@@ -307,6 +183,7 @@ pub(super) fn analyze(
     options: Options,
     run: &Run,
     selected: Option<Vec<PathBuf>>,
+    retries: &SidecarRetries,
 ) -> Result<Plan> {
     let scoped = selected.is_some();
     let paths = if let Some(mut selected) = selected {
@@ -328,7 +205,7 @@ pub(super) fn analyze(
         selected.dedup();
         selected
     } else {
-        paths(root, Some(run), |error| {
+        paths(root, run, |error| {
             let path = error.path().map(Path::to_owned);
             run.error(path.as_deref(), error.into());
         })?
@@ -342,20 +219,10 @@ pub(super) fn analyze(
         match Song::read(
             path.clone(),
             options.cover || options.layout.is_some() || options.deduplicate,
-            true,
+            options.bitrate.is_some() || options.lyrics || options.deduplicate,
         ) {
-            Ok(mut song) => {
-                if options.deduplicate && song.title.is_some() && song.album_key().is_some() {
-                    let fingerprint = files::fingerprint(&song.path, run);
-                    run.check_cancelled()?;
-                    match fingerprint {
-                        Ok(hash) => song.fingerprint = Some(hash),
-                        Err(error) => {
-                            run.error(Some(&path), error.context("Inspect audio for duplicates"))
-                        }
-                    }
-                }
-                totals.add(&song);
+            Ok(song) => {
+                totals.add(&SongIdentity::from_song(&song));
                 folders
                     .entry(path.parent().unwrap_or(root).to_owned())
                     .or_default()
@@ -431,14 +298,23 @@ pub(super) fn analyze(
             && !song.artists.is_empty()
             && song.title.is_some()
             && song.duration.is_some();
+        let (defer_cover, defer_lyrics) = if cover || lyrics {
+            serde_json::to_vec(&song.stamp)
+                .map_or((false, false), |stamp| retries.for_song(&song.path, &stamp))
+        } else {
+            (false, false)
+        };
         tracks.push(TrackPlan {
             song,
             destination,
             convert,
-            cover,
-            lyrics,
+            cover: cover && !defer_cover,
+            lyrics: lyrics && !defer_lyrics,
             has_lyrics,
+            deferred_sidecars: (cover && defer_cover) || (lyrics && defer_lyrics),
             folder_cover,
+            fingerprint: None,
+            duplicate_checked: false,
             duplicate_of: None,
             conflict: false,
         });
@@ -453,18 +329,15 @@ pub(super) fn analyze(
             item.convert,
         )
     });
+    if options.deduplicate {
+        fingerprint_candidates(&mut tracks, run)?;
+    }
     let mut keepers = HashMap::new();
     let mut destinations = HashMap::<PathBuf, usize>::new();
     for item in &mut tracks {
         run.check_cancelled()?;
-        if let (Some(hash), Some(album), Some(title), Some(samples), Some(channels)) = (
-            &item.song.fingerprint,
-            item.song.album_key(),
-            &item.song.title,
-            item.song.samples,
-            item.song.channels,
-        ) {
-            let key = (hash.clone(), album, normalize(title), samples, channels);
+        if let (Some(hash), Some(identity)) = (&item.fingerprint, item.song.duplicate_key()) {
+            let key = (hash.clone(), identity);
             let keeper = keepers.entry(key).or_insert_with(|| item.song.path.clone());
             if *keeper != item.song.path {
                 item.duplicate_of = Some(keeper.clone());
@@ -504,12 +377,11 @@ pub(super) fn analyze(
         let missing =
             item.song.missing_tags(&options, item.has_lyrics) && item.duplicate_of.is_none();
         summary.missing_tags += usize::from(missing);
+        summary.deferred_sidecars +=
+            usize::from(item.deferred_sidecars && item.duplicate_of.is_none());
         if !item.needs_work() {
-            let dedup_checked = !options.deduplicate
-                || (item.song.fingerprint.is_some()
-                    && item.song.samples.is_some()
-                    && item.song.channels.is_some());
-            summary.optimized += usize::from(!missing && dedup_checked);
+            let dedup_checked = !options.deduplicate || item.duplicate_checked;
+            summary.optimized += usize::from(!missing && dedup_checked && !item.deferred_sidecars);
             continue;
         }
         summary.planned += 1;
@@ -533,6 +405,7 @@ pub(super) fn analyze(
         status.planned_albums = summary.planned_albums;
         status.optimized = summary.optimized;
         status.missing_tags = summary.missing_tags;
+        status.deferred_sidecars = summary.deferred_sidecars;
         status.duplicates = summary.duplicates;
         status.moves = summary.moves;
         status.conversions = summary.conversions;

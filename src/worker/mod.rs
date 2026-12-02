@@ -1,6 +1,9 @@
 pub(crate) mod doctor;
 mod library;
+mod metadata;
+pub(crate) mod playback;
 mod sidecars;
+pub(crate) mod usage;
 
 pub(crate) use library::Library;
 use library::{LibraryIndex, normalize};

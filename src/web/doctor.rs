@@ -211,6 +211,7 @@ fn panel(
                 </dl>
                 <p class="doctor-muted" data-doctor-breakdown="" hidden=true></p>
                 <p class="doctor-muted" data-doctor-missing="" hidden=true></p>
+                <p class="doctor-muted" data-doctor-deferred="" hidden=true></p>
                 <p class="doctor-muted" data-doctor-stale="" hidden=true>"Options changed. Analyze again to review the new plan."</p>
                 <p data-doctor-result="" role="status" hidden=true></p>
                 <div data-doctor-cleanup="" hidden=true>

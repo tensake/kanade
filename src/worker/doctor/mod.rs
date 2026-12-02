@@ -138,6 +138,8 @@ pub struct Status {
     pub phase: Phase,
     pub stopping: bool,
     pub analyzed: usize,
+    pub duplicate_candidates: usize,
+    pub fingerprinted: usize,
     pub songs: usize,
     pub albums: usize,
     pub artists: usize,
@@ -145,6 +147,7 @@ pub struct Status {
     pub planned_albums: usize,
     pub optimized: usize,
     pub missing_tags: usize,
+    pub deferred_sidecars: usize,
     pub duplicates: usize,
     pub quarantined: usize,
     pub deleted: usize,
@@ -199,14 +202,6 @@ pub struct RunSummary {
     total: usize,
 }
 
-#[derive(Default, Serialize)]
-pub struct Overview {
-    pub songs: usize,
-    pub albums: usize,
-    pub artists: usize,
-    pub unreadable: usize,
-}
-
 impl Run {
     fn snapshot(&self) -> Status {
         self.status.lock().expect("Doctor run status").clone()
@@ -241,10 +236,6 @@ impl Run {
 }
 
 impl Doctor {
-    pub async fn overview(root: PathBuf) -> Result<Overview> {
-        tokio::task::spawn_blocking(move || plan::overview(&root)).await?
-    }
-
     pub fn status(&self) -> Status {
         let jobs = self.0.lock().expect("Doctor jobs");
         jobs.by_scope
@@ -269,6 +260,9 @@ impl Doctor {
                 let job = &jobs.by_scope[watch];
                 let status = job.run.status.lock().expect("Doctor run status");
                 let (count, total) = match status.phase {
+                    Phase::Analyzing if status.duplicate_candidates > 0 => {
+                        (status.fingerprinted, status.duplicate_candidates)
+                    }
                     Phase::QueuedAnalysis | Phase::Analyzing => (status.analyzed, status.songs),
                     _ => (status.processed, status.planned),
                 };
@@ -551,7 +545,13 @@ async fn analyze(
         }
         None => None,
     };
-    tokio::task::spawn_blocking(move || plan::analyze(&root, options, &run, selected)).await?
+    let retries = if options.cover || options.lyrics {
+        store.doctor_sidecar_retries().await?
+    } else {
+        Default::default()
+    };
+    tokio::task::spawn_blocking(move || plan::analyze(&root, options, &run, selected, &retries))
+        .await?
 }
 
 #[cfg(test)]

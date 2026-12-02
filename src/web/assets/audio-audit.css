@@ -29,7 +29,115 @@ body { margin: 0; }
 }
 .app-name img { display: block; }
 .app-main { padding-block: clamp(2rem, 5vw, 3.75rem); }
+.app:has(.floating-audio:not([hidden])) .app-main {
+    padding-block-end: calc(var(--floating-audio-height, 10rem) + 3rem + env(safe-area-inset-bottom));
+}
+.floating-audio {
+    --ak-surface: #242834;
+    --ak-bg: #20232d;
+    --ak-text: #f2f4fc;
+    --ak-muted: #bdc4d4;
+    --ak-accent: #a9c4ff;
+    --ak-focus: #b8ccff;
+    --ak-border: #50566a;
+    --ak-control-track: #4b5060;
+    color-scheme: dark;
+    position: fixed;
+    z-index: 20;
+    inset-inline: max(.75rem, env(safe-area-inset-left)) max(.75rem, env(safe-area-inset-right));
+    inset-block-end: calc(1.5rem + env(safe-area-inset-bottom));
+    max-inline-size: 45rem;
+    margin-inline: auto;
+    border-radius: 1.25rem;
+    background: rgb(22 25 34 / .94);
+    color: var(--ak-text);
+    box-shadow: 0 .65rem 2.2rem rgb(0 0 0 / .27);
+}
+@supports (backdrop-filter: blur(1px)) {
+    .floating-audio {
+        background: rgb(22 25 34 / .68);
+        backdrop-filter: blur(20px) saturate(125%);
+    }
+}
+.floating-audio[hidden] { display: none; }
+.app .floating-audio .ak-music-controls {
+    border: 0;
+    background: transparent;
+    padding: .9rem 1rem .9rem;
+}
+.app .floating-audio .ak-music-track {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
+    align-items: baseline;
+    padding-inline-end: 2.5rem;
+}
+.floating-audio .ak-music-track strong {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-inline-size: 0;
+}
+.floating-audio-close {
+    position: absolute;
+    inset-block-start: .55rem;
+    inset-inline-end: .6rem;
+}
+.app .floating-audio-close .ak-button { min-block-size: 2rem; }
+.floating-audio-error { margin: 0 1rem .75rem; color: #ffd4ce; font-size: .875rem; }
+@media (prefers-reduced-motion: no-preference) {
+    .floating-audio:not([hidden]) {
+        transition: opacity 260ms cubic-bezier(.2,.75,.25,1), translate 260ms cubic-bezier(.2,.75,.25,1);
+    }
+    @starting-style {
+        .floating-audio:not([hidden]) { opacity: 0; translate: 0 .65rem; }
+    }
+}
+
 .page-heading { margin-block-end: 1.5rem; }
+.library-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: .75rem 1.25rem; }
+.library-song-search { display: flex; flex-wrap: wrap; gap: .65rem; margin-block-end: 1rem; }
+.library-song-search .ak-input { flex: 1 1 13rem; }
+.library-song-list { list-style: none; margin: 0; padding: 0; }
+.library-song {
+    display: grid;
+    grid-template-columns: 2.5rem minmax(0, 1fr);
+    align-items: center;
+    gap: .75rem;
+    padding: .55rem .4rem;
+    border-block-end: 1px solid var(--ak-border);
+}
+.library-song-info { display: grid; min-inline-size: 0; gap: .125rem; }
+.library-song-info strong, .library-song-credit { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.library-song-credit { color: var(--ak-muted); font-size: .875rem; }
+.library-song-credit:empty { display: none; }
+.library-song-pages { display: flex; flex-wrap: wrap; gap: 1rem; margin-block-start: 1rem; }
+.song-cover { position: relative; }
+.song-cover-play {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    color: white;
+    background: rgb(0 0 0 / .5);
+    text-decoration: none;
+    opacity: 0;
+}
+.song-cover-play[hidden], .song-cover img[hidden] { display: none; }
+[data-song-entry]:has(.song-cover-play[href]) { cursor: pointer; }
+[data-song-entry]:is(:focus-within, :active) .song-cover-play { opacity: 1; }
+@media (hover: hover) {
+    [data-song-entry]:hover .song-cover-play { opacity: 1; }
+}
+.song-cover-play:focus-visible { outline: 2px solid white; outline-offset: -3px; }
+.song-cover-play svg { inline-size: 1.45rem; block-size: 1.45rem; fill: currentColor; }
+.app-navigation-status:not(.ak-visually-hidden) {
+    position: fixed; inset-block-start: 1rem; inset-inline: 1rem;
+    z-index: 30; margin: 0 auto; padding: .75rem;
+    inline-size: fit-content; max-inline-size: calc(100% - 2rem);
+    background: var(--ak-surface); border-radius: var(--ak-radius);
+    box-shadow: 0 .3rem 1rem rgb(0 0 0 / .16);
+}
 .page-heading h1 {
     margin: 0;
     font-size: clamp(2.2rem, 5vw, 3.4rem);
@@ -304,6 +412,44 @@ body { margin: 0; }
 .library-stats dd, .doctor-summary dd { margin: .1rem 0 0; font-weight: 700; font-variant-numeric: tabular-nums; }
 .library-stats dd { font-size: clamp(1.35rem, 4vw, 2.5rem); }
 .library-stats .ak-counter-visible { white-space: normal; }
+
+#library-usage { margin-block-start: 2.5rem; scroll-margin-block-start: 6rem; }
+.library-storage-totals {
+    display: grid;
+    gap: clamp(.5rem, 2vw, 1rem);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+    margin: 0 0 1rem;
+}
+.library-storage-totals > div, .library-usage-card {
+    min-inline-size: 0;
+    padding: clamp(.75rem, 2vw, 1rem);
+    border-radius: var(--ak-radius);
+    background: var(--ak-surface);
+}
+.library-storage-totals dt { color: var(--ak-muted); }
+.library-storage-totals dd {
+    margin: .2rem 0 0;
+    font-size: clamp(1rem, 2.3vw, 1.65rem);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+.library-disk-progress { margin-block-start: .65rem; }
+@media (prefers-reduced-motion: no-preference) {
+    [data-storage-animated] .library-disk-progress .ak-progress-fill {
+        transform-origin: left center;
+        animation: library-disk-fill .65s cubic-bezier(.2,.75,.25,1) backwards;
+    }
+}
+@keyframes library-disk-fill { from { transform: scaleX(0); } }
+.library-usage-card h3 {
+    margin: 0 0 .75rem;
+    text-align: start;
+    font-size: 1.05rem;
+    font-weight: 700;
+}
+.library-history-form { margin-block-end: 1rem; }
+.library-history-form .ak-picker-track { border: 0; overflow: clip; }
+.library-history-form [data-storage-apply]:not([hidden]) { display: block; margin-block-start: .5rem; }
 .library-watches { margin-block-start: 2rem; }
 .library-watch-grid {
     display: grid;
@@ -332,7 +478,14 @@ body { margin: 0; }
     font-weight: 650;
 }
 .library-watch-kind { color: var(--ak-muted); font-size: .8rem; }
-.library-watchlist-link, .doctor-resume { display: inline-block; margin-block-start: .9rem; }
+.library-watch-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .75rem;
+    margin-block-start: .9rem;
+}
+.doctor-resume { display: inline-block; margin-block-start: .9rem; }
 .doctor-scope { max-inline-size: 28rem; }
 .app .ak-section.doctor-surface {
     padding: clamp(.9rem, 2.6vw, 1.5rem);

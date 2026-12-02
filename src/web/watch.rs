@@ -1,6 +1,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::store::{AUTOMATIC_DOWNLOADING, AUTOMATIC_QUEUED, WatchTrack};
+use crate::worker::playback::{audio_url, mime};
 
 use super::*;
 
@@ -12,11 +13,14 @@ struct TrackStatus {
     downloadable: bool,
     error: Option<String>,
     catalog: String,
+    playback: Option<String>,
+    mime: Option<&'static str>,
 }
 
 impl TrackStatus {
-    fn new(track: &WatchTrack) -> (Self, Tone) {
+    fn new(track: &WatchTrack, root: &std::path::Path) -> (Self, Tone) {
         let installed = track.installed();
+        let path = track.path.as_deref().filter(|_| installed);
         let (label, tone, name) = match (track.job, installed, track.available, track.previous) {
             (2 | AUTOMATIC_DOWNLOADING, _, _, _) => ("Downloading", Tone::Info, "info"),
             (1 | AUTOMATIC_QUEUED, _, _, _) => ("Queued", Tone::Info, "info"),
@@ -47,6 +51,8 @@ impl TrackStatus {
                 downloadable: !installed && track.available && track.job == 0,
                 error: track.error.clone(),
                 catalog: format!("{:016x}", catalog.finish()),
+                playback: path.and_then(|path| audio_url(root, path)),
+                mime: path.and_then(mime),
             },
             tone,
         )
@@ -56,13 +62,14 @@ impl TrackStatus {
 async fn track_statuses(
     store: &Store,
     id: i64,
+    root: PathBuf,
 ) -> anyhow::Result<Vec<(WatchTrack, TrackStatus, Tone)>> {
     let tracks = store.tracks(id, true).await?;
     Ok(tokio::task::spawn_blocking(move || {
         tracks
             .into_iter()
             .map(|track| {
-                let (status, tone) = TrackStatus::new(&track);
+                let (status, tone) = TrackStatus::new(&track, &root);
                 (track, status, tone)
             })
             .collect()
@@ -81,7 +88,7 @@ pub(super) async fn detail(
         Ok(None) => return message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
         Err(error) => return internal_error(error, theme),
     };
-    let tracks = match track_statuses(&app.store, id).await {
+    let tracks = match track_statuses(&app.store, id, app.music_root).await {
         Ok(tracks) => tracks,
         Err(error) => return internal_error(error, theme),
     };
@@ -159,6 +166,7 @@ fn track_rows<'a>(
             let anchor = (kind == TrackListKind::ShortReleases).then(|| format!("track-{track_id}"));
             let catalog = status.catalog.clone();
             let title = track.title.clone();
+            let play_title = title.clone();
             let accessible_label = format!("Download {title}");
             let error = status.error.clone();
             let has_error = error.is_some();
@@ -167,13 +175,10 @@ fn track_rows<'a>(
             let downloadable = status.downloadable;
             let duration = track.duration.map(|seconds| format!("{}:{:02}", seconds / 60, seconds % 60));
             view! {
-                <li class="track-row" id=anchor tabindex=(kind == TrackListKind::ShortReleases).then_some("-1") data-track-id=track_id.to_string() data-track-catalog=catalog>
-                    <span class="track-thumbnail">
-                        {track.thumbnail.clone().map(|url| view! {
-                            <img src=url alt="" width="40" height="40" loading="lazy" referrerpolicy="no-referrer" />
-                        })}
-                    </span>
-                    <span class="track-title" title=title>{title.clone()}</span>
+                <li class="track-row" data-song-entry="" id=anchor tabindex=(kind == TrackListKind::ShortReleases).then_some("-1") data-track-id=track_id.to_string() data-track-catalog=catalog>
+                    <player::TrackCover title=play_title artist=track.artist.clone().unwrap_or_default()
+                        url=status.playback.clone() mime=status.mime thumbnail=track.thumbnail.clone() />
+                    <span class="track-title" title=title.clone()>{title.clone()}</span>
                     <span class="track-artist" title=track.artist.clone()>{track.artist.clone()}</span>
                     {show_release.then(|| view! { <span class="track-album" title=track.album.clone()>{track.album.clone()}</span> })}
                     <span class="track-duration">{duration}</span>
@@ -188,7 +193,7 @@ fn track_rows<'a>(
             }
     }).collect_view();
     view! {
-        <ul class="track-rows" data-kind=if show_release { "Artist" } else { "Album" }
+        <ul class="track-rows" data-player-queue="" data-kind=if show_release { "Artist" } else { "Album" }
             data-short-releases=(kind == TrackListKind::ShortReleases).then_some("") role="list">{rows}</ul>
     }.into_any()
 }
@@ -375,7 +380,7 @@ pub(super) async fn download_all(
 }
 
 pub(super) async fn statuses(State(app): State<App>, Path(id): Path<i64>) -> Response {
-    match track_statuses(&app.store, id).await {
+    match track_statuses(&app.store, id, app.music_root).await {
         Ok(tracks) => (
             [(header::CACHE_CONTROL, "no-store")],
             Json(

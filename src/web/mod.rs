@@ -1,6 +1,8 @@
 mod cookies;
 mod doctor;
 mod library;
+mod player;
+mod usage;
 mod watch;
 
 use std::{path::PathBuf, sync::Arc};
@@ -35,6 +37,8 @@ pub struct App {
     pub music_root: PathBuf,
     pub doctor: crate::worker::doctor::Doctor,
     pub cookies: YouTubeCookies,
+    pub usage: crate::worker::usage::LibraryUsage,
+    pub playback: crate::worker::playback::Playback,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +122,10 @@ pub fn router(state: App) -> Router {
     Router::new()
         .route("/", get(library::page_view))
         .route("/library/overview", get(library::overview))
+        .route("/library/usage/history", get(usage::history))
+        .route("/library/songs", get(player::songs))
+        .route("/library/audio/{token}", get(player::audio))
+        .route("/library/artwork/{token}", get(player::artwork))
         .route("/doctor", get(doctor::page_view))
         .route("/doctor/runs", get(doctor::runs))
         .route("/doctor/runs/{id}/stop", post(doctor::stop))
@@ -171,6 +179,24 @@ pub fn router(state: App) -> Router {
                 asset(
                     "text/javascript; charset=utf-8",
                     include_str!("assets/audio-audit.js"),
+                )
+            }),
+        )
+        .route(
+            "/assets/audio-player.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("assets/audio-player.js"),
+                )
+            }),
+        )
+        .route(
+            "/assets/navigation.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("assets/navigation.js"),
                 )
             }),
         )
@@ -258,6 +284,7 @@ fn page(
                 <link rel="stylesheet" href="/assets/audio-audit.css" />
                 <script type="module" src="/assets/aikyatchi.js"></script>
                 <script type="module" src="/assets/audio-audit.js"></script>
+                <script type="module" src="/assets/audio-player.js"></script>
             </head>
             <body>
                 <ThemeScope theme=theme class="app">
@@ -270,7 +297,9 @@ fn page(
                             <UnderlineNav items=nav current=current.to_owned() label="Primary navigation" />
                         </div>
                     </header>
-                    {content}
+                    <div data-app-view="">{content}</div>
+                    <p class="app-navigation-status ak-visually-hidden" role="status" data-navigation-status=""></p>
+                    <player::Player />
                 </ThemeScope>
             </body>
         </html>

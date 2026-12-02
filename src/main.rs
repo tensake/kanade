@@ -40,14 +40,18 @@ async fn main() -> Result<()> {
     .with_youtube_cookies(cookies.clone());
     let wake = Arc::new(Notify::new());
     let doctor = worker::doctor::Doctor::default();
+    let usage = worker::usage::LibraryUsage::new(library.root.clone());
     let app = App {
         store: store.clone(),
         wake: wake.clone(),
         music_root: library.root.clone(),
         doctor: doctor.clone(),
         cookies,
+        usage: usage.clone(),
+        playback: worker::playback::Playback::new(library.root.clone()),
     };
     let listener = TcpListener::bind(setting("LISTEN_ADDR", "0.0.0.0:8080")).await?;
+    let usage_task = tokio::spawn(usage.record_history(store.clone()));
     let mut worker = tokio::spawn(worker::run(
         store,
         wake,
@@ -64,7 +68,9 @@ async fn main() -> Result<()> {
         }
     };
     worker.abort();
+    usage_task.abort();
     let _ = worker.await;
+    let _ = usage_task.await;
     drop(worker_lock);
     result
 }

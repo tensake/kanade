@@ -23,6 +23,8 @@ use super::{
 };
 
 const COVER_LIMIT: u64 = 8 * 1024 * 1024;
+const MISSING_SIDECAR_RETRY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const FAILED_LOOKUP_RETRY: Duration = Duration::from_secs(60 * 60);
 
 pub(super) fn picture_size(picture: &Picture) -> u32 {
     PictureInformation::from_picture(picture).map_or(0, |info| info.width.min(info.height))
@@ -50,21 +52,31 @@ pub(super) fn read_picture(path: &Path) -> Result<Picture> {
     picture(&bytes)
 }
 
+pub(super) fn folder_cover_path(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            ["cover", "folder", "front"]
+                .iter()
+                .any(|stem| name.eq_ignore_ascii_case(stem))
+        })
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["jpg", "jpeg", "png"]
+                    .iter()
+                    .any(|kind| ext.eq_ignore_ascii_case(kind))
+            })
+}
+
 pub(super) fn folder_cover(path: &Path) -> Option<(PathBuf, u32)> {
     fs::read_dir(path)
         .ok()?
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if !path.file_stem()?.to_str().is_some_and(|name| {
-                ["cover", "folder", "front"]
-                    .iter()
-                    .any(|stem| name.eq_ignore_ascii_case(stem))
-            }) || !path.extension()?.to_str().is_some_and(|ext| {
-                ["jpg", "jpeg", "png"]
-                    .iter()
-                    .any(|kind| ext.eq_ignore_ascii_case(kind))
-            }) {
+            if !folder_cover_path(&path) {
                 return None;
             }
             let size = picture_size(&read_picture(&path).ok()?);
@@ -73,10 +85,13 @@ pub(super) fn folder_cover(path: &Path) -> Option<(PathBuf, u32)> {
         .max_by(|left, right| (left.1, &left.0).cmp(&(right.1, &right.0)))
 }
 
+#[derive(Default)]
 pub(super) struct Updates {
     pub cover: Option<Picture>,
     pub lyrics: Option<Lyrics>,
     pub unresolved: bool,
+    pub cover_retry: Option<Duration>,
+    pub lyrics_retry: Option<Duration>,
 }
 
 pub(super) type CoverCache = HashMap<(String, String), Result<Option<Picture>, String>>;
@@ -91,7 +106,9 @@ pub(super) async fn refine(
     let song = &item.song;
     let mut cover = None;
     let mut lyrics = None;
-    let mut unresolved = false;
+    let mut cover_retry = None;
+    let mut lyrics_retry = None;
+    let mut cover_preservation_failed = false;
     let watched = if item.cover || item.lyrics {
         match store.metadata_for_path(&song.path).await {
             Ok(watched) => watched.filter(|item| {
@@ -170,12 +187,14 @@ pub(super) async fn refine(
             Ok(Some(candidate))
                 if picture_size(&candidate) > song.cover_size(item.folder_cover.as_ref()) =>
             {
-                unresolved |= picture_size(&candidate) < COVER_MIN;
+                if picture_size(&candidate) < COVER_MIN {
+                    cover_retry = Some(MISSING_SIDECAR_RETRY);
+                }
                 cover = Some(candidate);
             }
-            Ok(_) => unresolved = true,
+            Ok(_) => cover_retry = Some(MISSING_SIDECAR_RETRY),
             Err(error) => {
-                unresolved = true;
+                cover_retry = Some(FAILED_LOOKUP_RETRY);
                 run.error(Some(&song.path), anyhow::anyhow!("Cover lookup: {error}"));
             }
         }
@@ -188,7 +207,7 @@ pub(super) async fn refine(
         match read_picture(path) {
             Ok(picture) => cover = Some(picture),
             Err(error) => {
-                unresolved = true;
+                cover_preservation_failed = true;
                 run.error(Some(&song.path), error.context("Preserve local cover"));
             }
         }
@@ -227,13 +246,13 @@ pub(super) async fn refine(
         .await
         {
             Ok(Ok(Some(value))) => lyrics = Some(value),
-            Ok(Ok(None)) => unresolved = true,
+            Ok(Ok(None)) => lyrics_retry = Some(MISSING_SIDECAR_RETRY),
             Ok(Err(error)) => {
-                unresolved = true;
+                lyrics_retry = Some(FAILED_LOOKUP_RETRY);
                 run.error(Some(&song.path), error.context("Lyrics lookup"));
             }
             Err(error) => {
-                unresolved = true;
+                lyrics_retry = Some(FAILED_LOOKUP_RETRY);
                 run.error(
                     Some(&song.path),
                     anyhow::Error::from(error).context("Lyrics lookup"),
@@ -244,7 +263,9 @@ pub(super) async fn refine(
     Updates {
         cover,
         lyrics,
-        unresolved,
+        unresolved: cover_preservation_failed || cover_retry.is_some() || lyrics_retry.is_some(),
+        cover_retry,
+        lyrics_retry,
     }
 }
 
