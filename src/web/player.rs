@@ -44,6 +44,7 @@ pub(super) fn Player() -> impl IntoView {
 pub(super) fn TrackCover(
     title: String,
     #[prop(optional)] artist: String,
+    #[prop(optional)] album: String,
     url: Option<String>,
     mime: Option<&'static str>,
     #[prop(optional_no_strip)] thumbnail: Option<String>,
@@ -62,7 +63,7 @@ pub(super) fn TrackCover(
                     loading="lazy" referrerpolicy="no-referrer" />
             })}
             <a class="song-cover-play" href=url data-play-track="" data-title=title
-                data-artist=artist data-mime=mime aria-label=label hidden=hidden>
+                data-artist=artist data-album=album data-mime=mime aria-label=label hidden=hidden>
                 {icon(PLAY).run()}
             </a>
         </span>
@@ -118,7 +119,7 @@ pub(super) async fn songs(
         let rows = entries.into_iter().map(|song| {
             view! {
                 <li class="library-song" data-song-entry="">
-                    <TrackCover title=song.title.clone() artist=song.artist.clone()
+                    <TrackCover title=song.title.clone() artist=song.artist.clone() album=song.album.clone()
                         url=Some(song.url.clone()) mime=Some(song.mime) />
                     <div class="library-song-info">
                         <strong>{song.title.clone()}</strong>

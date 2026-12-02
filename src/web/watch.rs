@@ -177,6 +177,7 @@ fn track_rows<'a>(
             view! {
                 <li class="track-row" data-song-entry="" id=anchor tabindex=(kind == TrackListKind::ShortReleases).then_some("-1") data-track-id=track_id.to_string() data-track-catalog=catalog>
                     <player::TrackCover title=play_title artist=track.artist.clone().unwrap_or_default()
+                        album=track.album.clone()
                         url=status.playback.clone() mime=status.mime thumbnail=track.thumbnail.clone() />
                     <span class="track-title" title=title.clone()>{title.clone()}</span>
                     <span class="track-artist" title=track.artist.clone()>{track.artist.clone()}</span>
