@@ -729,6 +729,7 @@ mod tests {
     #[test]
     fn matches_bilingual_titles_and_feature_credits_without_accepting_other_recordings() {
         let album = Album {
+            release: Default::default(),
             title: "Compilation".into(),
             artists: vec![credit("Various Artists")],
             tracks: vec![],

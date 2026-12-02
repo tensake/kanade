@@ -203,6 +203,7 @@ pub(super) async fn refine(
             })
             .collect();
         let album = Album {
+            release: Default::default(),
             title: song.album.clone().unwrap_or_default(),
             artists: vec![],
             tracks: vec![],

@@ -213,6 +213,24 @@ fn panel(
                 <p class="doctor-muted" data-doctor-missing="" hidden=true></p>
                 <p class="doctor-muted" data-doctor-stale="" hidden=true>"Options changed. Analyze again to review the new plan."</p>
                 <p data-doctor-result="" role="status" hidden=true></p>
+                <div data-doctor-cleanup="" hidden=true>
+                    <Button variant=ButtonVariant::Outline class="doctor-cleanup-open" icon=icon(REMOVE)>
+                        "Delete quarantined songs"
+                    </Button>
+                </div>
+                <p data-doctor-deleted="" tabindex="-1" role="status" hidden=true></p>
+                <dialog class="doctor-cleanup-dialog" data-doctor-cleanup-dialog="" aria-labelledby="doctor-cleanup-heading">
+                    <form data-doctor-cleanup-form="" class="ak-stack" method="dialog">
+                        <h2 id="doctor-cleanup-heading">"Delete quarantined songs"</h2>
+                        <p>"Review the files to permanently delete and the library copy Doctor kept for each song."</p>
+                        <p data-doctor-cleanup-status="" role="status"></p>
+                        <ul class="doctor-cleanup-list" data-doctor-cleanup-list="" aria-label="Quarantined songs" tabindex="0" hidden=true></ul>
+                        <div class="ak-cluster">
+                            <Button variant=ButtonVariant::Outline class="doctor-cleanup-close">"Cancel"</Button>
+                            <Button kind=ButtonType::Submit class="doctor-cleanup-delete" disabled=true>"Permanently delete"</Button>
+                        </div>
+                    </form>
+                </dialog>
                 <div data-doctor-issues="" hidden=true>
                     <Notice tone=Tone::Warning>
                         <p data-doctor-issue-count=""></p>
@@ -278,6 +296,40 @@ pub(super) async fn duplicates(
     {
         Some(paths) => ([(header::CACHE_CONTROL, "no-store")], Json(paths)).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub(super) async fn quarantine_preview(
+    State(app): State<App>,
+    Query(preview): Query<DuplicatePreview>,
+) -> Response {
+    match app
+        .doctor
+        .quarantine_preview(preview.watch, preview.id, &app.music_root)
+    {
+        Some(songs) => ([(header::CACHE_CONTROL, "no-store")], Json(songs)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub(super) async fn delete_quarantine(
+    State(app): State<App>,
+    Query(scope): Query<Scope>,
+    headers: HeaderMap,
+    Json(confirmation): Json<Confirmation>,
+) -> Response {
+    if !same_site(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        app.doctor
+            .delete_quarantine(scope.watch, confirmation.id, &app.music_root)
+    })
+    .await
+    {
+        Ok(Ok(status)) => ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response(),
+        Ok(Err(error)) => (StatusCode::CONFLICT, error.to_string()).into_response(),
+        Err(error) => internal_error(error.into(), theme(&headers)),
     }
 }
 

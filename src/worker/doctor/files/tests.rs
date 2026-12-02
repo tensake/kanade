@@ -105,6 +105,8 @@ async fn quarantines_exact_audio_and_preserves_lyrics_and_watch_paths() -> Resul
     assert!(doctor.duplicate_paths(Some(1), review.id, &root).is_none());
     assert!(doctor.queue_optimization(review.id, Some(1)).is_err());
     assert!(doctor.queue_optimization(review.id + 1, None).is_err());
+    assert!(doctor.quarantine_preview(None, review.id, &root).is_none());
+    assert!(doctor.delete_quarantine(None, review.id, &root).is_err());
     doctor.queue_optimization(review.id, None)?;
     assert!(doctor.run_next(&library, &mut catalog, &store).await);
     let result = doctor.status();
@@ -130,6 +132,30 @@ async fn quarantines_exact_audio_and_preserves_lyrics_and_watch_paths() -> Resul
         |row| row.get(0),
     )?;
     assert_eq!(Path::new(&path), audio);
+    assert_eq!(result.quarantined, 1);
+    assert!(
+        doctor
+            .quarantine_preview(Some(1), result.id, &root)
+            .is_none()
+    );
+    let preview = doctor.quarantine_preview(None, result.id, &root).unwrap();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].keep, "The Band/One Album/One Song.mp3");
+    let quarantined = root.join(&preview[0].delete[0]);
+    assert!(quarantined.starts_with(root.join(DUPLICATES)) && quarantined.is_file());
+
+    let moved_keeper = audio.with_extension("backup");
+    fs::rename(&audio, &moved_keeper)?;
+    let blocked = doctor.delete_quarantine(None, result.id, &root)?;
+    assert_eq!((blocked.quarantined, blocked.deleted), (1, 0));
+    assert!(quarantined.is_file());
+    fs::rename(moved_keeper, &audio)?;
+
+    let removed = doctor.delete_quarantine(None, result.id, &root)?;
+    assert_eq!((removed.quarantined, removed.deleted), (0, 1));
+    assert!(!quarantined.exists());
+    assert!(audio.is_file() && audio.with_extension("lrc").is_file());
+    assert_eq!(doctor.delete_quarantine(None, result.id, &root)?.deleted, 1);
     doctor.queue_analysis(options, None, "All".into())?;
     doctor.run_next(&library, &mut catalog, &store).await;
     let status = doctor.status();

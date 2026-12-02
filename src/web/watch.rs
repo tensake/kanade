@@ -1,3 +1,5 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use crate::store::{AUTOMATIC_DOWNLOADING, AUTOMATIC_QUEUED, WatchTrack};
 
 use super::*;
@@ -9,6 +11,7 @@ struct TrackStatus {
     tone: &'static str,
     downloadable: bool,
     error: Option<String>,
+    catalog: String,
 }
 
 impl TrackStatus {
@@ -22,6 +25,20 @@ impl TrackStatus {
             (_, _, _, true) => ("Missing", Tone::Warning, "warning"),
             _ => ("Not installed", Tone::Neutral, "neutral"),
         };
+        let mut catalog = DefaultHasher::new();
+        (
+            &track.title,
+            &track.album,
+            &track.release_id,
+            &track.release_kind,
+            track.release_year,
+            track.top_rank,
+            &track.artist,
+            track.duration,
+            &track.thumbnail,
+            &track.cover,
+        )
+            .hash(&mut catalog);
         (
             Self {
                 id: track.id,
@@ -29,6 +46,7 @@ impl TrackStatus {
                 tone: name,
                 downloadable: !installed && track.available && track.job == 0,
                 error: track.error.clone(),
+                catalog: format!("{:016x}", catalog.finish()),
             },
             tone,
         )
@@ -38,9 +56,8 @@ impl TrackStatus {
 async fn track_statuses(
     store: &Store,
     id: i64,
-    include_metadata: bool,
 ) -> anyhow::Result<Vec<(WatchTrack, TrackStatus, Tone)>> {
-    let tracks = store.tracks(id, include_metadata).await?;
+    let tracks = store.tracks(id, true).await?;
     Ok(tokio::task::spawn_blocking(move || {
         tracks
             .into_iter()
@@ -64,7 +81,7 @@ pub(super) async fn detail(
         Ok(None) => return message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
         Err(error) => return internal_error(error, theme),
     };
-    let tracks = match track_statuses(&app.store, id, true).await {
+    let tracks = match track_statuses(&app.store, id).await {
         Ok(tracks) => tracks,
         Err(error) => return internal_error(error, theme),
     };
@@ -76,33 +93,18 @@ pub(super) async fn detail(
         let artwork = watch.artwork.or_else(|| tracks.iter().find_map(|(track, _, _)| track.cover.clone()));
         let empty = tracks.is_empty();
         let can_download = tracks.iter().any(|(_, status, _)| status.downloadable);
-        let rows = tracks.into_iter().map(|(track, status, tone)| {
-            let track_id = track.id;
-            let title = track.title;
-            let accessible_label = format!("Download {title}");
-            let has_error = status.error.is_some();
-            let duration = track.duration.map(|seconds| format!("{}:{:02}", seconds / 60, seconds % 60));
+        let catalog = if empty {
             view! {
-                <li class="track-row" data-track-id=track_id.to_string()>
-                    <span class="track-thumbnail">
-                        {track.thumbnail.map(|url| view! {
-                            <img src=url alt="" width="40" height="40" loading="lazy" referrerpolicy="no-referrer" />
-                        })}
-                    </span>
-                    <span class="track-title" title=title>{title.clone()}</span>
-                    <span class="track-artist" title=track.artist>{track.artist.clone()}</span>
-                    {artist.then(|| view! { <span class="track-album" title=track.album>{track.album.clone()}</span> })}
-                    <span class="track-duration">{duration}</span>
-                    <span class="track-status" aria-live="polite"><Badge tone=tone>{status.label}</Badge></span>
-                    <form class="track-download" method="post"
-                        action=format!("/watches/{id}/tracks/{track_id}/download") hidden=!status.downloadable>
-                        <Button kind=ButtonType::Submit variant=ButtonVariant::Outline icon=icon(DOWNLOAD)
-                            accessible_label=accessible_label><span>"Download"</span></Button>
-                    </form>
-                    <div class="track-error" hidden=!has_error><Notice tone=Tone::Danger>{status.error}</Notice></div>
-                </li>
-            }
-        }).collect_view();
+                <Section title="Songs" flush=true>
+                    <EmptyState title="No tracks yet" description="Tracks will appear after Audio Audit scans this watch." />
+                </Section>
+            }.into_any()
+        } else if artist {
+            artist_catalog(id, &tracks).into_any()
+        } else {
+            let rows = track_rows(id, &tracks, TrackListKind::Release);
+            view! { <Section title="Songs" flush=true>{rows}</Section> }.into_any()
+        };
         page(theme, "Watch details", "watches", view! {
             <main class="app-main watch-detail">
                 <Link href="/watches".to_owned()>"All watches"</Link>
@@ -129,20 +131,223 @@ pub(super) async fn detail(
                         </div>
                     </div>
                 </header>
-                <Section title="Songs" flush=true>
-                    <div data-track-list=format!("/watches/{id}/tracks")>
-                        {if empty {
-                            view! {
-                                <EmptyState title="No tracks yet" description="Tracks will appear after Audio Audit scans this watch." />
-                            }.into_any()
-                        } else {
-                            view! { <ul class="track-rows" data-kind=kind role="list">{rows}</ul> }.into_any()
-                        }}
-                    </div>
-                </Section>
+                <div class="watch-catalog" data-track-list=format!("/watches/{id}/tracks")>
+                    {catalog}
+                </div>
             </main>
         }).into_response()
     })
+}
+
+type TrackRow = (WatchTrack, TrackStatus, Tone);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackListKind {
+    Featured,
+    ShortReleases,
+    Release,
+}
+
+fn track_rows<'a>(
+    id: i64,
+    tracks: impl IntoIterator<Item = &'a TrackRow>,
+    kind: TrackListKind,
+) -> AnyView {
+    let show_release = kind != TrackListKind::Release;
+    let rows = tracks.into_iter().map(|(track, status, tone)| {
+            let track_id = track.id;
+            let anchor = (kind == TrackListKind::ShortReleases).then(|| format!("track-{track_id}"));
+            let catalog = status.catalog.clone();
+            let title = track.title.clone();
+            let accessible_label = format!("Download {title}");
+            let error = status.error.clone();
+            let has_error = error.is_some();
+            let tone = *tone;
+            let label = status.label;
+            let downloadable = status.downloadable;
+            let duration = track.duration.map(|seconds| format!("{}:{:02}", seconds / 60, seconds % 60));
+            view! {
+                <li class="track-row" id=anchor tabindex=(kind == TrackListKind::ShortReleases).then_some("-1") data-track-id=track_id.to_string() data-track-catalog=catalog>
+                    <span class="track-thumbnail">
+                        {track.thumbnail.clone().map(|url| view! {
+                            <img src=url alt="" width="40" height="40" loading="lazy" referrerpolicy="no-referrer" />
+                        })}
+                    </span>
+                    <span class="track-title" title=title>{title.clone()}</span>
+                    <span class="track-artist" title=track.artist.clone()>{track.artist.clone()}</span>
+                    {show_release.then(|| view! { <span class="track-album" title=track.album.clone()>{track.album.clone()}</span> })}
+                    <span class="track-duration">{duration}</span>
+                    <span class="track-status" aria-live="polite"><Badge tone=tone>{label}</Badge></span>
+                    <form class="track-download" method="post"
+                        action=format!("/watches/{id}/tracks/{track_id}/download") hidden=!downloadable>
+                        <Button kind=ButtonType::Submit variant=ButtonVariant::Outline icon=icon(DOWNLOAD)
+                            accessible_label=accessible_label><span>"Download"</span></Button>
+                    </form>
+                    <div class="track-error" hidden=!has_error><Notice tone=Tone::Danger>{error}</Notice></div>
+                </li>
+            }
+    }).collect_view();
+    view! {
+        <ul class="track-rows" data-kind=if show_release { "Artist" } else { "Album" }
+            data-short-releases=(kind == TrackListKind::ShortReleases).then_some("") role="list">{rows}</ul>
+    }.into_any()
+}
+
+struct ReleaseGroup<'a> {
+    tracks: Vec<&'a TrackRow>,
+}
+
+impl ReleaseGroup<'_> {
+    fn first(&self) -> &WatchTrack {
+        &self.tracks[0].0
+    }
+
+    fn anchor(&self) -> String {
+        format!("release-{}", self.first().id)
+    }
+
+    fn kind(&self) -> &str {
+        let track = self.first();
+        track.release_kind.as_deref().unwrap_or_else(|| {
+            // Older catalogs have no release metadata. Match both plain and bilingual titles.
+            let title = track.title.trim().to_lowercase();
+            let album = track.album.trim().to_lowercase();
+            if track.release_id.is_none()
+                && self.tracks.len() == 1
+                && !album.is_empty()
+                && (title == album
+                    || title
+                        .strip_suffix(&album)
+                        .is_some_and(|prefix| prefix.ends_with(" - ")))
+            {
+                "Single"
+            } else {
+                "Album"
+            }
+        })
+    }
+
+    fn metadata(&self) -> String {
+        self.first().release_year.map_or_else(
+            || self.kind().to_owned(),
+            |year| format!("{} · {year}", self.kind()),
+        )
+    }
+}
+
+fn release_tracks(id: i64, release: &ReleaseGroup<'_>, show_type: bool) -> impl IntoView + use<> {
+    view! {
+        <section class="release-tracks" id=release.anchor()>
+            <h3>{release.first().album.clone()}</h3>
+            {show_type.then(|| view! { <p class="release-type">{release.metadata()}</p> })}
+            {track_rows(id, release.tracks.iter().copied(), TrackListKind::Release)}
+        </section>
+    }
+}
+
+fn artist_catalog(id: i64, tracks: &[TrackRow]) -> impl IntoView + use<> {
+    let mut featured: Vec<_> = tracks
+        .iter()
+        .filter(|(track, _, _)| track.top_rank.is_some())
+        .collect();
+    let heading = if featured.is_empty() {
+        featured = tracks.iter().collect();
+        featured.sort_unstable_by_key(|(track, _, _)| std::cmp::Reverse(track.id));
+        "New songs"
+    } else {
+        featured.sort_unstable_by_key(|(track, _, _)| (track.top_rank, track.id));
+        featured.dedup_by_key(|(track, _, _)| track.top_rank);
+        "Top songs"
+    };
+    featured.truncate(5);
+
+    let mut indices = std::collections::HashMap::new();
+    let mut releases: Vec<ReleaseGroup<'_>> = Vec::new();
+    for row in tracks {
+        let track = &row.0;
+        let key = (track.release_id.as_deref(), track.album.as_str());
+        let index = *indices.entry(key).or_insert_with(|| {
+            releases.push(ReleaseGroup { tracks: Vec::new() });
+            releases.len() - 1
+        });
+        releases[index].tracks.push(row);
+    }
+
+    let (mut short, remaining): (Vec<_>, Vec<_>) = releases.into_iter().partition(|release| {
+        ["single", "ep", "single & ep", "singles & eps"]
+            .iter()
+            .any(|kind| release.kind().eq_ignore_ascii_case(kind))
+    });
+    short.sort_by_key(|release| std::cmp::Reverse(release.first().release_year));
+    let (albums, other): (Vec<_>, Vec<_>) = remaining
+        .into_iter()
+        .partition(|release| release.kind().eq_ignore_ascii_case("album"));
+    let card_count = short.len();
+    let cards = short.iter().enumerate().map(|(index, release)| {
+        let first = release.first();
+        let artwork = first.cover.clone().or_else(|| first.thumbnail.clone());
+        view! {
+            <li>
+                <a class="release-card" href=format!("#track-{}", first.id)
+                    aria-describedby=format!("release-position-{index}")>
+                    <span class="track-thumbnail">
+                        {artwork.map(|url| view! {
+                            <img src=url alt="" width="192" height="192" loading="lazy" referrerpolicy="no-referrer" />
+                        })}
+                    </span>
+                    <strong>{first.album.clone()}</strong>
+                    <span class="release-type">{release.metadata()}</span>
+                </a>
+                <span class="ak-visually-hidden" id=format!("release-position-{index}")>
+                    {format!("{} of {card_count}", index + 1)}
+                </span>
+            </li>
+        }
+    }).collect_view();
+    let short_tracks = track_rows(
+        id,
+        short
+            .iter()
+            .flat_map(|release| release.tracks.iter().copied()),
+        TrackListKind::ShortReleases,
+    );
+    let album_tracks = albums
+        .iter()
+        .map(|release| release_tracks(id, release, false))
+        .collect_view();
+    let other_tracks = other
+        .iter()
+        .map(|release| release_tracks(id, release, true))
+        .collect_view();
+    let featured_rows = track_rows(id, featured, TrackListKind::Featured);
+    view! {
+        <Section title=heading flush=true>{featured_rows}</Section>
+        {(!short.is_empty()).then(|| view! {
+            <Section flush=true>
+                <div data-release-carousel="" role="region" aria-roledescription="carousel"
+                    aria-labelledby="short-releases-heading">
+                    <div class="release-shelf-header">
+                        <h2 id="short-releases-heading">"Singles & EPs"</h2>
+                        <div class="release-shelf-controls" data-release-controls="" hidden=true>
+                            <button type="button" aria-label="Previous releases" aria-controls="release-shelf"
+                                aria-disabled="true">{icon("m15 6-6 6 6 6").run()}</button>
+                            <button type="button" aria-label="Next releases" aria-controls="release-shelf"
+                                aria-disabled="true">{icon("m9 6 6 6-6 6").run()}</button>
+                        </div>
+                    </div>
+                    <ul id="release-shelf" class="release-shelf" role="list" tabindex="0" aria-label="Releases">{cards}</ul>
+                    <p class="ak-visually-hidden" role="status" data-release-status=""></p>
+                </div>
+                {short_tracks}
+            </Section>
+        })}
+        {(!albums.is_empty()).then(|| view! {
+            <Section title="Albums" flush=true><div class="release-groups">{album_tracks}</div></Section>
+        })}
+        {(!other.is_empty()).then(|| view! {
+            <Section title="Other releases" flush=true><div class="release-groups">{other_tracks}</div></Section>
+        })}
+    }
 }
 
 pub(super) async fn download_all(
@@ -170,7 +375,7 @@ pub(super) async fn download_all(
 }
 
 pub(super) async fn statuses(State(app): State<App>, Path(id): Path<i64>) -> Response {
-    match track_statuses(&app.store, id, false).await {
+    match track_statuses(&app.store, id).await {
         Ok(tracks) => (
             [(header::CACHE_CONTROL, "no-store")],
             Json(

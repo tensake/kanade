@@ -7,7 +7,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use aikyatchi::{
     Badge, Button, ButtonType, ButtonVariant, Checkbox, EmptyState, Field, Link, NavItem, NavList,
-    Notice, Section, ThemeId, ThemeScope, ThemeSelector, Tone, UnderlineNav,
+    Notice, PickerItem, Section, SegmentedPicker, ThemeId, ThemeScope, ThemeSelector, Tone,
+    UnderlineNav,
 };
 use axum::{
     Form, Json, Router,
@@ -86,6 +87,10 @@ pub fn router(state: App) -> Router {
         .route("/doctor/runs/{id}/stop", post(doctor::stop))
         .route("/library/doctor", get(doctor::status).post(doctor::analyze))
         .route("/library/doctor/duplicates", get(doctor::duplicates))
+        .route(
+            "/library/doctor/quarantine",
+            get(doctor::quarantine_preview).post(doctor::delete_quarantine),
+        )
         .route("/library/doctor/optimize", post(doctor::optimize))
         .route("/watches", get(dashboard))
         .route("/watch-status", get(watch_status))
@@ -544,24 +549,16 @@ fn download_page(
 ) -> Html<String> {
     let sidecars = form.sidecars();
     Owner::new().with(|| {
-        let formats = AudioFormat::ALL.into_iter().map(|format| {
-            let extension = format.extension();
-            let checked = form.format == extension;
-            view! {
-                <label class="format-option">
-                    <input type="radio" name="format" value=extension checked=checked required />
-                    {format.label()}
-                </label>
-            }
-        }).collect_view();
+        let formats = AudioFormat::ALL.into_iter()
+            .map(|format| PickerItem::new(format.extension(), format.label()))
+            .collect();
+        let selected = Signal::derive(move || form.format.clone());
         settings_page(theme, "downloads", view! {
             <Section title="Downloads" flush=true class="settings-panel">
                 <form method="post" action="/settings/downloads" class="ak-stack downloads-form" aria-label="Download settings">
                     {feedback.map(|(tone, text)| view! { <Notice tone=tone announce=true>{text}</Notice> })}
-                    <fieldset class="format-field">
-                        <legend>"Audio format"</legend>
-                        <div class="ak-cluster">{formats}</div>
-                    </fieldset>
+                    <SegmentedPicker name="format" label="Audio format" items=formats selected=selected
+                        required=true show_label=true />
                     <Field label="Folder layout" hint="Relative to the music folder. Use {artist}, {album}, {track}, and {song}. The file extension is added automatically." hint_id="folder-layout-hint">
                         <input name="layout" class="ak-input" type="text" value=form.layout required maxlength="512"
                             list="folder-layout-examples" aria-describedby="folder-layout-hint" spellcheck="false" />

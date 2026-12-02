@@ -110,7 +110,7 @@ async fn scan(
     };
 
     for (release_id, selection) in selected.releases {
-        let album = match catalog
+        let mut album = match catalog
             .album(&release_id, selected.playlist.as_deref())
             .await
         {
@@ -121,6 +121,7 @@ async fn scan(
                 continue;
             }
         };
+        selection.fill_release_type(&mut album);
         let owner = selected.owner.as_deref();
         if owner.is_none() {
             report.name = Some(album.title.clone());
@@ -197,6 +198,7 @@ async fn scan(
             ))?;
             let item = DownloadTrack {
                 album: Album {
+                    release: album.release.clone(),
                     title: album.title.clone(),
                     artists: album.artists.clone(),
                     tracks: vec![],
@@ -206,6 +208,11 @@ async fn scan(
                 track: track.clone(),
                 artists: artists.clone(),
                 number,
+                top_rank: selection
+                    .profile_song(track, &album)
+                    .and_then(|video| selected.top_songs.get(video))
+                    .or_else(|| selected.top_songs.get(&track.video))
+                    .copied(),
             };
             let read_only = matches!(mode, ScanMode::Count | ScanMode::Capture(_))
                 || matches!(mode, ScanMode::NewOnly(baseline) if baseline.contains(&album, track));
@@ -345,6 +352,7 @@ async fn download_track(
         track,
         artists,
         number,
+        ..
     } = serde_json::from_str(payload)?;
     anyhow::ensure!(
         track.available && video(&track.video),

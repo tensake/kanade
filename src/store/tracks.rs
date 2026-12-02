@@ -20,12 +20,18 @@ pub struct DownloadTrack {
     pub track: Track,
     pub artists: Vec<Credit>,
     pub number: u32,
+    #[serde(default)]
+    pub top_rank: Option<usize>,
 }
 
 pub struct WatchTrack {
     pub id: i64,
     pub title: String,
     pub album: String,
+    pub release_id: Option<String>,
+    pub release_kind: Option<String>,
+    pub release_year: Option<u16>,
+    pub top_rank: Option<usize>,
     pub artist: Option<String>,
     pub duration: Option<u64>,
     pub thumbnail: Option<String>,
@@ -61,6 +67,10 @@ fn row(row: &Row) -> tokio_rusqlite::rusqlite::Result<WatchTrack> {
         duration: row.get(9)?,
         thumbnail: row.get(10)?,
         cover: row.get(11)?,
+        release_id: row.get(12)?,
+        release_kind: row.get(13)?,
+        release_year: row.get(14)?,
+        top_rank: row.get(15)?,
     })
 }
 
@@ -95,7 +105,11 @@ impl Store {
                     CASE WHEN ?2 THEN json_extract(t.payload,'$.artists[0].name') END,
                     CASE WHEN ?2 THEN json_extract(t.payload,'$.track.duration') END,
                     CASE WHEN ?2 THEN coalesce(json_extract(t.payload,'$.album.thumbnail'),json_extract(t.payload,'$.album.cover')) END,
-                    CASE WHEN ?2 THEN json_extract(t.payload,'$.album.cover') END
+                    CASE WHEN ?2 THEN json_extract(t.payload,'$.album.cover') END,
+                    CASE WHEN ?2 THEN nullif(json_extract(t.payload,'$.album.release.id'),'') END,
+                    CASE WHEN ?2 THEN json_extract(t.payload,'$.album.release.kind') END,
+                    CASE WHEN ?2 THEN json_extract(t.payload,'$.album.release.year') END,
+                    CASE WHEN ?2 THEN json_extract(t.payload,'$.top_rank') END
                 FROM watch_tracks t LEFT JOIN installed_tracks i ON i.track_key=t.track_key
                 WHERE t.watch_id=?1 ORDER BY t.album COLLATE NOCASE,t.position,t.id")?
                 .query_map(params![watch_id, include_metadata], row)?.collect::<tokio_rusqlite::rusqlite::Result<_>>()
@@ -317,6 +331,7 @@ mod tests {
         let watch = store.claim().await?.expect("watch ready to scan");
         let item = DownloadTrack {
             album: Album {
+                release: Default::default(),
                 title: "Album".into(),
                 artists: vec![],
                 tracks: vec![],
@@ -332,6 +347,7 @@ mod tests {
             },
             artists: vec![],
             number: 1,
+            top_rank: None,
         };
 
         assert!(

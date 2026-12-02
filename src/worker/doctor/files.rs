@@ -15,12 +15,12 @@ use lofty::{
     probe::Probe,
     tag::{ItemKey, Tag, TagExt, TagType},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{process::Command, time::timeout};
 
 use super::{
     Cancelled, Options, Run,
-    plan::{Plan, Song, TrackPlan},
+    plan::{Plan, Song, Stamp, TrackPlan},
     refine::{CoverCache, Updates, refine, save_lyrics, upgrade_folder_cover},
 };
 use crate::{
@@ -501,13 +501,89 @@ async fn finish_move(
     }
 }
 
+pub(super) struct QuarantinedSong {
+    keeper: PathBuf,
+    keeper_stamp: Stamp,
+    files: Vec<(PathBuf, Stamp)>,
+}
+
+#[derive(Serialize)]
+pub struct QuarantinePreview {
+    pub keep: String,
+    pub delete: Vec<String>,
+}
+
+impl QuarantinedSong {
+    pub fn preview(&self, root: &Path) -> QuarantinePreview {
+        let relative = |path: &Path| {
+            path.strip_prefix(root)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        };
+        QuarantinePreview {
+            keep: relative(&self.keeper),
+            // The audio file is displayed first and deleted last.
+            delete: self
+                .files
+                .iter()
+                .rev()
+                .map(|(path, _)| relative(path))
+                .collect(),
+        }
+    }
+
+    pub fn delete(&mut self, root: &Path) -> Result<()> {
+        let folder = root.join(DUPLICATES);
+        ensure!(
+            self.keeper.starts_with(root) && !self.keeper.starts_with(&folder),
+            "The kept song is outside the active library"
+        );
+        verify_stamp(&self.keeper, &self.keeper_stamp)
+            .context("The kept song has changed or is missing")?;
+        for (path, stamp) in &self.files {
+            ensure!(path.starts_with(&folder), "Invalid quarantine path");
+            verify_stamp(path, stamp).with_context(|| {
+                format!("Quarantined file changed or is missing: {}", path.display())
+            })?;
+        }
+        let parent = self
+            .files
+            .first()
+            .and_then(|(path, _)| path.parent())
+            .map(Path::to_path_buf);
+        while let Some((path, _)) = self.files.first() {
+            fs::remove_file(path).with_context(|| format!("Delete {}", path.display()))?;
+            self.files.remove(0);
+        }
+        if let Some(parent) = parent {
+            for directory in parent.ancestors().take_while(|path| *path != folder) {
+                if fs::remove_dir(directory).is_err() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_stamp(path: &Path, stamp: &Stamp) -> Result<()> {
+    let parent = path.parent().context("Missing file directory")?;
+    ensure!(
+        parent.canonicalize()? == parent && &Stamp::read(path)? == stamp,
+        "File changed"
+    );
+    Ok(())
+}
+
 async fn quarantine(
     root: &Path,
     song: &Song,
     keeper: &Path,
+    keeper_stamp: &Stamp,
     store: &Store,
     run: &Run,
-) -> Result<()> {
+) -> Result<QuarantinedSong> {
     song.verify()?;
     let folder = root.join(DUPLICATES);
     music_directory(root, &folder)?;
@@ -520,8 +596,17 @@ async fn quarantine(
         .context("Missing quarantine directory")?;
     music_directory(root, parent)?;
     let sidecars = copy_lyrics(&song.path, &destination, false)?;
+    let mut files = sidecars
+        .iter()
+        .map(|source| {
+            let path = parent.join(source.file_name().context("Missing lyrics file name")?);
+            let stamp = Stamp::read(&path)?;
+            Ok((path, stamp))
+        })
+        .collect::<Result<Vec<_>>>()?;
     publish_move(&song.path, &destination)?;
     let _ = staging.keep();
+    let stamp = Stamp::read(&destination)?;
     if let Err(error) = copy_lyrics(&destination, keeper, true) {
         run.error(
             Some(keeper),
@@ -529,7 +614,12 @@ async fn quarantine(
         );
     }
     finish_move(&song.path, keeper, sidecars, store, run).await;
-    Ok(())
+    files.push((destination, stamp));
+    Ok(QuarantinedSong {
+        keeper: keeper.to_owned(),
+        keeper_stamp: keeper_stamp.clone(),
+        files,
+    })
 }
 
 pub(super) async fn optimize(
@@ -609,21 +699,21 @@ pub(super) async fn optimize(
             .as_ref()
             .and_then(|path| keepers.get(path));
         let result = match keeper {
-            Some((path, stamp)) => match (
-                path.parent().and_then(|p| p.canonicalize().ok()),
-                super::plan::Stamp::read(path),
-            ) {
-                (parent, Ok(current))
-                    if parent.as_deref() == path.parent() && current == *stamp =>
-                {
-                    quarantine(root, &item.song, path, store, run).await
-                }
-                _ => Err(anyhow::anyhow!("The copy to keep changed after analysis")),
+            Some((path, stamp)) => match verify_stamp(path, stamp) {
+                Ok(()) => quarantine(root, &item.song, path, stamp, store, run).await,
+                Err(error) => Err(error.context("The copy to keep changed after analysis")),
             },
             None => Err(anyhow::anyhow!("The copy to keep could not be verified")),
         };
         match result {
-            Ok(()) => run.update(|status| status.changed += 1),
+            Ok(song) => {
+                run.quarantine.lock().expect("Doctor quarantine").push(song);
+                run.update(|status| {
+                    status.changed += 1;
+                    status.quarantined += 1;
+                });
+            }
+
             Err(error) => run.error(Some(&item.song.path), error),
         }
         run.update(|status| status.processed += 1);

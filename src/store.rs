@@ -12,7 +12,10 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::settings::{DEFAULT_LAYOUT, DownloadSettings, SidecarSettings};
+use crate::{
+    catalog::source::Source,
+    settings::{DEFAULT_LAYOUT, DownloadSettings, SidecarSettings},
+};
 use tokio_rusqlite::{
     Connection,
     rusqlite::{OptionalExtension, Row, TransactionBehavior, params},
@@ -218,6 +221,25 @@ impl Store {
             if version < 9 {
                 tx.execute_batch("CREATE INDEX watch_tracks_automatic_queue ON watch_tracks(watch_id, id) WHERE job=3;")?;
                 tx.pragma_update(None, "user_version", 9)?;
+            }
+            if version < 10 {
+                let legacy = tx.prepare(
+                    "SELECT id, url FROM watches WHERE EXISTS (
+                        SELECT 1 FROM watch_tracks t WHERE t.watch_id=watches.id
+                        AND json_extract(t.payload,'$.album.release.id') IS NULL
+                    )",
+                )?.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                    .collect::<tokio_rusqlite::rusqlite::Result<Vec<_>>>()?;
+                for (id, url) in legacy {
+                    if matches!(Source::parse(&url), Ok(Source::Artist(_) | Source::Handle(_))) {
+                        tx.execute(
+                            "UPDATE watches SET catalog_ready=0,
+                                next_scan=CASE WHEN enabled=0 THEN 0 ELSE next_scan END WHERE id=?",
+                            [id],
+                        )?;
+                    }
+                }
+                tx.pragma_update(None, "user_version", 10)?;
             }
             tx.commit()?;
             Ok(())
@@ -425,6 +447,40 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn schedules_release_metadata_refresh_for_legacy_artist_watches() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let store = Store::open(data.path()).await?;
+        store.0.call(|db| {
+            db.execute_batch(
+                "PRAGMA user_version=9;
+                 INSERT INTO watches(id,label,url,enabled,status,phase,catalog_ready,next_scan)
+                 VALUES
+                     (1,'Old artist','https://music.youtube.com/@Chenomio',1,'Ready','complete',1,9999999999),
+                     (2,'Paused artist','https://music.youtube.com/@paused',0,'Paused','paused',1,9999999999),
+                     (3,'Old album','https://music.youtube.com/browse/MPREb123456789',0,'Paused','paused',1,9999999999),
+                     (4,'Updated artist','https://music.youtube.com/@updated',1,'Ready','complete',1,9999999999);
+                 INSERT INTO watch_tracks(watch_id,track_key,title,album,position,available,payload)
+                 SELECT id,'track','Song','Release',1,1,CASE WHEN id=4
+                     THEN json_object('album',json_object('release',json_object('id','release-id')))
+                     ELSE '{}' END FROM watches;
+                 UPDATE watches SET total_songs=1, total_albums=1;",
+            )
+        }).await?;
+        drop(store);
+
+        let reopened = Store::open(data.path()).await?;
+        let paused = reopened.claim().await?.context("paused metadata refresh")?;
+        assert_eq!(paused.id, 2);
+        assert!(paused.count_only);
+        let active = reopened.claim().await?.context("active metadata refresh")?;
+        assert_eq!(active.id, 1);
+        assert!(active.count_only);
+        assert!(reopened.claim().await?.is_none());
+        assert_eq!(reopened.tracks(1, true).await?.len(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn refreshes_missing_totals_without_rescheduling_downloads() -> Result<()> {

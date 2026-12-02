@@ -94,17 +94,74 @@ if (themeForm) {
     });
 }
 
+const releaseCarousel = document.querySelector("[data-release-carousel]");
+if (releaseCarousel) {
+    const shelf = releaseCarousel.querySelector(".release-shelf");
+    const controls = releaseCarousel.querySelector("[data-release-controls]");
+    const [previous, next] = controls.querySelectorAll("button");
+    const status = releaseCarousel.querySelector("[data-release-status]");
+    const cards = Array.from(shelf.children);
+    let pendingOffset;
+    let settledIndex = 0;
+
+    const end = () => Math.max(0, shelf.scrollWidth - shelf.clientWidth);
+    const step = () => cards.length > 1 ? cards[1].offsetLeft - cards[0].offsetLeft : shelf.clientWidth;
+
+    function updateControls() {
+        controls.hidden = end() < 1;
+        previous.setAttribute("aria-disabled", String(shelf.scrollLeft < 1));
+        next.setAttribute("aria-disabled", String(end() - shelf.scrollLeft < 1));
+    }
+
+    function scrollReleases(direction, button) {
+        if (button.getAttribute("aria-disabled") === "true") return;
+        const cardWidth = step();
+        const visibleCards = Math.max(1, Math.floor((shelf.clientWidth + 1) / cardWidth));
+        const offset = pendingOffset ?? shelf.scrollLeft;
+        pendingOffset = Math.max(0, Math.min(end(), offset + direction * visibleCards * cardWidth));
+        shelf.scrollTo({ left: pendingOffset });
+    }
+
+    function settle() {
+        pendingOffset = undefined;
+        updateControls();
+        const index = Math.floor((shelf.scrollLeft + 1) / step());
+        if (index !== settledIndex) {
+            settledIndex = index;
+            status.textContent = `Release ${index + 1} of ${cards.length}`;
+        }
+    }
+
+    previous.addEventListener("click", () => scrollReleases(-1, previous));
+    next.addEventListener("click", () => scrollReleases(1, next));
+    if ("onscrollend" in shelf) {
+        shelf.addEventListener("scrollend", settle);
+    } else {
+        let timer;
+        shelf.addEventListener("scroll", () => {
+            clearTimeout(timer);
+            timer = setTimeout(settle, 120);
+        }, { passive: true });
+    }
+    releaseCarousel.dataset.enhanced = "";
+    updateControls();
+    new ResizeObserver(updateControls).observe(shelf);
+}
+
 const trackList = document.querySelector("[data-track-list]");
 if (trackList) {
     const downloadAll = document.querySelector(".watch-download-all");
-    const rows = new Map(Array.from(trackList.querySelectorAll("[data-track-id]"), row => [
-        Number(row.dataset.trackId),
-        {
+    const rows = new Map();
+    for (const row of trackList.querySelectorAll("[data-track-id]")) {
+        const id = Number(row.dataset.trackId);
+        if (!rows.has(id)) rows.set(id, []);
+        rows.get(id).push({
+            catalog: row.dataset.trackCatalog,
             badge: row.querySelector(".ak-badge"),
             download: row.querySelector(".track-download"),
             error: row.querySelector(".track-error"),
-        },
-    ]));
+        });
+    }
     let refreshing = false;
 
     async function refreshTracks() {
@@ -114,20 +171,21 @@ if (trackList) {
             const response = await fetch(trackList.dataset.trackList, { signal: AbortSignal.timeout(5000) });
             if (!response.ok) return;
             const tracks = await response.json();
-            if (tracks.length !== rows.size || tracks.some(track => !rows.has(track.id))) {
-                // Reload the album groups when the catalog has changed.
+            if (tracks.length !== rows.size || tracks.some(track => rows.get(track.id)?.[0].catalog !== track.catalog)) {
+                // Reload the release groups or featured songs when the catalog changes.
                 window.location.reload();
                 return;
             }
             downloadAll.disabled = !tracks.some(track => track.downloadable);
             for (const track of tracks) {
-                const row = rows.get(track.id);
-                if (row.badge.textContent !== track.label) row.badge.textContent = track.label;
-                row.badge.dataset.tone = track.tone;
-                row.download.hidden = !track.downloadable;
-                row.error.hidden = !track.error;
-                const error = row.error.firstElementChild;
-                if (error.textContent !== (track.error ?? "")) error.textContent = track.error ?? "";
+                for (const row of rows.get(track.id)) {
+                    if (row.badge.textContent !== track.label) row.badge.textContent = track.label;
+                    row.badge.dataset.tone = track.tone;
+                    row.download.hidden = !track.downloadable;
+                    row.error.hidden = !track.error;
+                    const error = row.error.firstElementChild;
+                    if (error.textContent !== (track.error ?? "")) error.textContent = track.error ?? "";
+                }
             }
         } catch {
             // Keep the last known state visible until the next poll succeeds.
@@ -190,6 +248,14 @@ if (doctor) {
     const quarantine = element("doctor-quarantine");
     const duplicateScroll = element("doctor-duplicate-scroll");
     const duplicateStatus = element("doctor-duplicate-status");
+    const cleanup = element("doctor-cleanup");
+    const cleanupDialog = element("doctor-cleanup-dialog");
+    const cleanupStatus = element("doctor-cleanup-status");
+    const cleanupList = element("doctor-cleanup-list");
+    const cleanupDelete = cleanupDialog.querySelector(".doctor-cleanup-delete");
+    const cleanupClose = cleanupDialog.querySelector(".doctor-cleanup-close");
+    let cleanupPreview;
+    let deleting = false;
     const alert = element("doctor-error");
     const job = element("doctor-job");
     const progress = element("doctor-progress");
@@ -274,6 +340,49 @@ if (doctor) {
         }
     }
 
+    async function loadQuarantine(id, notice = "") {
+        const preview = { id };
+        cleanupPreview = preview;
+        cleanupList.hidden = true;
+        cleanupDelete.disabled = true;
+        cleanupStatus.textContent = "Loading quarantined songs…";
+        const url = endpoint("/quarantine");
+        url.searchParams.set("id", id);
+        try {
+            const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
+            if (!response.ok) throw new Error("Could not load quarantined songs.");
+            const songs = await response.json();
+            if (cleanupPreview !== preview || !cleanupDialog.open) return;
+            const items = document.createDocumentFragment();
+            for (const song of songs) {
+                const item = document.createElement("li");
+                const files = document.createElement("dl");
+                for (const [label, paths] of [["Delete", song.delete], ["Keep", [song.keep]]]) {
+                    const term = document.createElement("dt");
+                    term.textContent = label;
+                    files.append(term);
+                    for (const path of paths) {
+                        const value = document.createElement("dd");
+                        value.textContent = path;
+                        files.append(value);
+                    }
+                }
+                item.append(files);
+                items.append(item);
+            }
+            cleanupList.replaceChildren(items);
+            cleanupList.hidden = !songs.length;
+            cleanupStatus.textContent = notice || (songs.length ?
+                `${n(songs.length)} quarantined ${songs.length === 1 ? "song" : "songs"}` :
+                "There are no quarantined songs left in this run.");
+            cleanupDelete.disabled = !songs.length || state?.id !== id;
+        } catch {
+            if (cleanupPreview === preview && cleanupDialog.open) {
+                cleanupStatus.textContent = "Could not load quarantined songs. Close and reopen the review to retry.";
+            }
+        }
+    }
+
     function render(next) {
         const phaseChanged = state?.phase !== next.phase || state?.id !== next.id || state?.stopping !== next.stopping;
         if (state?.id !== next.id && next.options) {
@@ -288,6 +397,14 @@ if (doctor) {
             updateFields();
         }
         state = next;
+        cleanup.hidden = !next.quarantined || !["complete", "cancelled"].includes(next.phase);
+        if (!deleting && cleanupDialog.open && cleanupPreview?.id !== next.id) cleanupDialog.close();
+        const deleted = element("doctor-deleted");
+        deleted.hidden = !next.deleted;
+        if (next.deleted) {
+            const summary = `${n(next.deleted)} quarantined ${next.deleted === 1 ? "song" : "songs"} deleted.`;
+            if (deleted.textContent !== summary) deleted.textContent = summary;
+        }
         fields.disabled = submitting || active.has(next.phase);
         const stale = editedPlan === next.id && next.phase === "review";
         element("doctor-stale").hidden = !stale;
@@ -367,14 +484,14 @@ if (doctor) {
     }
 
     async function refresh() {
-        if (submitting || refreshing || document.hidden) return;
+        if (submitting || deleting || refreshing || document.hidden) return;
         refreshing = true;
         const requestedRevision = revision;
         try {
             const response = await fetch(endpoint(), { signal: AbortSignal.timeout(5000) });
             if (!response.ok) throw new Error("Could not load Doctor status.");
             const status = await response.json();
-            if (!submitting && revision === requestedRevision) {
+            if (!submitting && !deleting && revision === requestedRevision) {
                 if (!state) showError("");
                 render(status);
             }
@@ -435,6 +552,46 @@ if (doctor) {
     confirm.addEventListener("submit", event => {
         event.preventDefault();
         if (!confirm.hidden && !optimize.disabled) void submit(endpoint("/optimize"), { id: state.id });
+    });
+    cleanup.querySelector("button").addEventListener("click", () => {
+        if (cleanup.hidden || cleanupDialog.open) return;
+        cleanupDialog.showModal();
+        cleanupClose.focus();
+        void loadQuarantine(state.id);
+    });
+    cleanupClose.addEventListener("click", () => cleanupDialog.close());
+    cleanupDialog.addEventListener("cancel", event => { if (deleting) event.preventDefault(); });
+    element("doctor-cleanup-form").addEventListener("submit", async event => {
+        event.preventDefault();
+        if (cleanupDelete.disabled || deleting || cleanupPreview?.id !== state?.id) return;
+        deleting = true;
+        revision++;
+        cleanupDelete.disabled = true;
+        cleanupClose.disabled = true;
+        cleanupStatus.textContent = "Deleting quarantined files…";
+        const id = state.id;
+        try {
+            const response = await fetch(endpoint("/quarantine"), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id }),
+            });
+            if (!response.ok) throw new Error(await response.text());
+            const result = await response.json();
+            render(result);
+            if (result.quarantined) {
+                await loadQuarantine(id, "Some songs could not be deleted. See the Doctor issues below the result for details.");
+            } else {
+                cleanupDialog.close();
+                element("doctor-deleted").focus();
+            }
+        } catch (error) {
+            await loadQuarantine(id, error.message || "Could not delete quarantined songs.");
+        } finally {
+            deleting = false;
+            cleanupClose.disabled = false;
+            schedule(100);
+        }
     });
     document.addEventListener("visibilitychange", () => { if (!document.hidden) schedule(0); });
     window.addEventListener("pageshow", event => { if (event.persisted) schedule(0); });

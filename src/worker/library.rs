@@ -438,6 +438,7 @@ mod tests {
             id: None,
         };
         let album = Album {
+            release: Default::default(),
             title: "Compilation".into(),
             cover: None,
             thumbnail: None,

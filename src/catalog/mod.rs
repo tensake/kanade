@@ -11,8 +11,7 @@ use ytmusicapi::{
     JsonDict, YTMusic,
     helpers::initialize_context,
     parsers::{
-        albums::parse_album_header_2024, browsing::parse_channel_contents, library::parse_albums,
-        playlists::parse_playlist_items,
+        albums::parse_album_header_2024, library::parse_albums, playlists::parse_playlist_items,
     },
 };
 
@@ -47,11 +46,20 @@ pub struct Track {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Album {
+    #[serde(default)]
+    pub release: ReleaseMetadata,
     pub title: String,
     pub artists: Vec<Credit>,
     pub tracks: Vec<Track>,
     pub cover: Option<url::Url>,
     pub thumbnail: Option<url::Url>,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ReleaseMetadata {
+    pub id: String,
+    pub kind: Option<String>,
+    pub year: Option<u16>,
 }
 
 pub struct Selection {
@@ -60,15 +68,30 @@ pub struct Selection {
     pub artwork: Option<url::Url>,
     pub releases: BTreeMap<String, Release>,
     pub playlist: Option<String>,
+    pub top_songs: BTreeMap<String, usize>,
 }
 
 #[derive(Default)]
 pub struct Release {
     pub full: bool,
+    short_release: bool,
     pub songs: BTreeMap<String, String>,
 }
 
 impl Release {
+    pub fn fill_release_type(&self, album: &mut Album) {
+        if album.release.kind.is_none() && self.short_release {
+            album.release.kind = Some(
+                if album.tracks.len() == 1 {
+                    "Single"
+                } else {
+                    "EP"
+                }
+                .into(),
+            );
+        }
+    }
+
     pub fn profile_song<'a>(&'a self, track: &Track, album: &Album) -> Option<&'a str> {
         if let Some((video, _)) = self.songs.get_key_value(&track.video) {
             return Some(video);
@@ -163,10 +186,52 @@ fn add_profile_songs(releases: &mut BTreeMap<String, Release>, songs: &[Value], 
     }
 }
 
+fn release_shelves(
+    sections: &[Value],
+) -> impl Iterator<Item = (bool, &Value, Option<&Vec<Value>>)> {
+    sections.iter().filter_map(|section| {
+        let shelf = section.get("musicCarouselShelfRenderer")?;
+        let title = shelf.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title/runs/0")?;
+        let short = match text(&title["text"]).trim().to_ascii_lowercase().as_str() {
+            "albums" => false,
+            "singles" | "eps" | "singles & eps" | "singles and eps" => true,
+            _ => return None,
+        };
+        let endpoint = &title["navigationEndpoint"]["browseEndpoint"];
+        Some((short, endpoint, shelf["contents"].as_array()))
+    })
+}
+
 fn object(value: Value) -> JsonDict {
     match value {
         Value::Object(value) => value,
         _ => unreachable!("request body is a JSON object"),
+    }
+}
+
+fn release_metadata(response: &Value) -> ReleaseMetadata {
+    let header = response
+        .pointer(TWO_COLUMN)
+        .or_else(|| response.pointer(SINGLE_COLUMN))
+        .into_iter()
+        .flat_map(rows)
+        .find_map(|section| section.get("musicResponsiveHeaderRenderer"));
+    let Some(header) = header else {
+        return ReleaseMetadata::default();
+    };
+    let kind = header
+        .pointer("/subtitle/runs/0/text")
+        .and_then(Value::as_str)
+        .filter(|kind| !kind.trim().is_empty())
+        .map(str::to_owned);
+    let year = rows(&header["subtitle"]["runs"])
+        .iter()
+        .filter_map(|run| run["text"].as_str()?.trim().parse::<u16>().ok())
+        .find(|year| (1900..=2999).contains(year));
+    ReleaseMetadata {
+        kind,
+        year,
+        ..ReleaseMetadata::default()
     }
 }
 
@@ -199,6 +264,7 @@ fn parse_album(response: Value) -> Result<(Album, Option<String>)> {
         .map(str::to_owned);
     Ok((
         Album {
+            release: release_metadata(&response),
             title: title.into(),
             artists,
             tracks,
@@ -278,6 +344,7 @@ impl Catalog {
                 },
             )]),
             playlist,
+            top_songs: BTreeMap::new(),
         })
     }
 
@@ -298,28 +365,27 @@ impl Catalog {
             .or_else(|| response.pointer(TWO_COLUMN))
             .and_then(Value::as_array)
             .context("YouTube Music artist has no catalog sections")?;
-        let categories = parse_channel_contents(sections);
         let mut releases = BTreeMap::<String, Release>::new();
-        for category in ["albums", "singles"] {
-            let Some(section) = categories.get(category) else {
-                continue;
-            };
-            for id in rows(&section["results"])
-                .iter()
-                .filter_map(|r| r["browseId"].as_str())
-                .filter(|id| source::album(id))
-            {
-                releases.entry(id.into()).or_default().full = true;
+        for (short, endpoint, items) in release_shelves(sections) {
+            for item in items.into_iter().flat_map(parse_albums) {
+                if let Some(id) = item["browseId"].as_str().filter(|id| source::album(id)) {
+                    let release = releases.entry(id.into()).or_default();
+                    release.full = true;
+                    release.short_release |= short;
+                }
             }
             if let (Some(id), Some(params)) =
-                (section["browseId"].as_str(), section["params"].as_str())
+                (endpoint["browseId"].as_str(), endpoint["params"].as_str())
             {
                 for id in self.release_shelf(id, params).await? {
-                    releases.entry(id).or_default().full = true;
+                    let release = releases.entry(id).or_default();
+                    release.full = true;
+                    release.short_release |= short;
                 }
             }
         }
 
+        let mut top_songs = BTreeMap::new();
         if let Some(shelf) = sections
             .iter()
             .filter_map(|section| section.get("musicShelfRenderer"))
@@ -329,11 +395,14 @@ impl Catalog {
             })
         {
             if let Some(items) = shelf["contents"].as_array() {
-                add_profile_songs(
-                    &mut releases,
-                    &parse_playlist_items(items, false, false),
-                    &owner,
-                );
+                let songs = parse_playlist_items(items, false, false);
+                for (rank, song) in songs.iter().enumerate() {
+                    let video = text(&song["videoId"]);
+                    if source::video(video) {
+                        top_songs.entry(video.to_owned()).or_insert(rank);
+                    }
+                }
+                add_profile_songs(&mut releases, &songs, &owner);
             }
             let id = text(
                 &shelf["title"]["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"],
@@ -357,6 +426,7 @@ impl Catalog {
             artwork: sidecars::artist_banner_url(header),
             releases,
             playlist: None,
+            top_songs,
         })
     }
 
@@ -425,12 +495,14 @@ impl Catalog {
     }
 
     pub async fn album(&self, id: &str, playlist: Option<&str>) -> Result<Album> {
-        let (album, actual_playlist) = parse_album(self.browse(json!({"browseId": id})).await?)?;
+        let (mut album, actual_playlist) =
+            parse_album(self.browse(json!({"browseId": id})).await?)?;
         if let Some(playlist) = playlist
             && actual_playlist.as_deref() != Some(playlist)
         {
             bail!("The resolved album does not match the requested official playlist");
         }
+        album.release.id = id.to_owned();
         Ok(album)
     }
 
@@ -511,6 +583,7 @@ mod tests {
     #[test]
     fn profile_video_variant_requires_a_unique_title_on_the_same_album() {
         let release = Release {
+            short_release: false,
             full: false,
             songs: BTreeMap::from([("L_73pcQWevM".into(), "Frail Flight".into())]),
         };
@@ -522,6 +595,7 @@ mod tests {
             duration: None,
         };
         let mut album = Album {
+            release: Default::default(),
             title: "Kasane Interlink".into(),
             cover: None,
             thumbnail: None,
@@ -545,6 +619,7 @@ mod tests {
         let (album, _) = parse_album(serde_json::from_str(include_str!(
             "../../tests/fixtures/album.json"
         ))?)?;
+        assert_eq!(album.release.kind.as_deref(), Some("Album"));
         assert_eq!(album.title, "Revival");
         assert_eq!(album.tracks.len(), 3);
         assert_eq!(album.tracks[0].video, "iKLU7z_xdYQ");

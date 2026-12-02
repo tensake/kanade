@@ -43,6 +43,7 @@ struct Job {
 pub(super) struct Run {
     status: Arc<Mutex<Status>>,
     cancel: CancellationToken,
+    quarantine: Arc<Mutex<Vec<files::QuarantinedSong>>>,
 }
 
 enum Work {
@@ -145,6 +146,8 @@ pub struct Status {
     pub optimized: usize,
     pub missing_tags: usize,
     pub duplicates: usize,
+    pub quarantined: usize,
+    pub deleted: usize,
     pub moves: usize,
     pub conversions: usize,
     pub covers: usize,
@@ -310,6 +313,45 @@ impl Doctor {
         Some(paths)
     }
 
+    pub fn quarantine_preview(
+        &self,
+        watch: Option<i64>,
+        id: u64,
+        root: &Path,
+    ) -> Option<Vec<files::QuarantinePreview>> {
+        let jobs = self.0.lock().expect("Doctor jobs");
+        let run = quarantine_run(&jobs, watch, id).ok()?;
+        let songs = run.quarantine.lock().expect("Doctor quarantine");
+        Some(songs.iter().map(|song| song.preview(root)).collect())
+    }
+
+    pub fn delete_quarantine(&self, watch: Option<i64>, id: u64, root: &Path) -> Result<Status> {
+        let jobs = self.0.lock().expect("Doctor jobs");
+        let run = quarantine_run(&jobs, watch, id)?;
+        if jobs
+            .by_scope
+            .values()
+            .any(|job| job.run.status.lock().expect("Doctor run status").phase == Phase::Optimizing)
+        {
+            bail!("Wait for Doctor to finish optimizing before deleting quarantined songs.");
+        }
+        let mut songs = run.quarantine.lock().expect("Doctor quarantine");
+        songs.retain_mut(|song| match song.delete(root) {
+            Ok(()) => {
+                run.update(|status| {
+                    status.quarantined -= 1;
+                    status.deleted += 1;
+                });
+                false
+            }
+            Err(error) => {
+                run.error(None, error);
+                true
+            }
+        });
+        Ok(run.snapshot())
+    }
+
     pub fn queue_analysis(
         &self,
         options: Options,
@@ -345,7 +387,7 @@ impl Doctor {
             Job {
                 run: Run {
                     status: Arc::new(Mutex::new(status.clone())),
-                    cancel: CancellationToken::new(),
+                    ..Run::default()
                 },
                 name,
                 pending: Some(Work::Analyze(options)),
@@ -476,6 +518,19 @@ impl Doctor {
         }
         true
     }
+}
+
+fn quarantine_run(jobs: &Jobs, watch: Option<i64>, id: u64) -> Result<&Run> {
+    let run = &jobs
+        .by_scope
+        .get(&watch)
+        .context("Doctor run has expired.")?
+        .run;
+    let status = run.status.lock().expect("Doctor run status");
+    if status.id != id || !matches!(status.phase, Phase::Complete | Phase::Cancelled) {
+        bail!("This Doctor run is unavailable for quarantine review.");
+    }
+    Ok(run)
 }
 
 async fn analyze(
