@@ -22,7 +22,8 @@ use tokio_rusqlite::{
 };
 
 pub(crate) const PAGE_SIZE: i64 = 24;
-const COLUMNS: &str = "id, label, url, enabled, status, phase, revision, source_name, new_only, total_songs, total_albums, artwork";
+pub(crate) const DEFAULT_INTERVAL_MINUTES: u32 = 24 * 60;
+const COLUMNS: &str = "id, label, url, enabled, status, phase, revision, source_name, new_only, total_songs, total_albums, artwork, interval_minutes";
 
 #[derive(Clone)]
 pub(crate) struct Store(Connection);
@@ -43,6 +44,7 @@ pub(crate) struct Watch {
     pub total_songs: Option<i64>,
     pub total_albums: Option<i64>,
     pub count_only: bool,
+    pub interval_minutes: u32,
 }
 
 #[derive(Clone)]
@@ -75,10 +77,11 @@ fn row(row: &Row<'_>) -> tokio_rusqlite::rusqlite::Result<Watch> {
         source_name: row.get(7)?,
         new_only: row.get(8)?,
         artwork: row.get(11)?,
-        baseline: row.get(12)?,
+        interval_minutes: row.get(12)?,
+        baseline: row.get(13)?,
         total_songs: row.get(9)?,
         total_albums: row.get(10)?,
-        count_only: row.get(13)?,
+        count_only: row.get(14)?,
     })
 }
 
@@ -241,6 +244,13 @@ impl Store {
                 }
                 tx.pragma_update(None, "user_version", 10)?;
             }
+            if version < 11 {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE watches ADD COLUMN interval_minutes INTEGER NOT NULL
+                     DEFAULT {DEFAULT_INTERVAL_MINUTES} CHECK(interval_minutes BETWEEN 1 AND 4294967295);"
+                ))?;
+                tx.pragma_update(None, "user_version", 11)?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -328,6 +338,7 @@ impl Store {
         url: String,
         enabled: bool,
         new_only: bool,
+        interval_minutes: Option<u32>,
     ) -> Result<bool> {
         let (phase, status) = if enabled {
             ("queued", "Queued")
@@ -338,6 +349,20 @@ impl Store {
             match id {
                 Some(id) => {
                     let tx = db.transaction()?;
+                    let rescheduled = tx.execute(
+                        "UPDATE watches SET label=?1,
+                            next_scan=CASE
+                                WHEN (phase='complete' AND next_scan>0) OR (phase='running' AND next_scan>unixepoch())
+                                THEN max(0,next_scan+60*(?2-interval_minutes))
+                                ELSE next_scan END,
+                            interval_minutes=?2
+                         WHERE id=?3 AND url=?4 AND enabled=?5 AND interval_minutes<>?2",
+                        params![label, interval_minutes, id, url, enabled],
+                    )?;
+                    if rescheduled != 0 {
+                        tx.commit()?;
+                        return Ok(rescheduled);
+                    }
                     tx.execute("DELETE FROM watch_tracks WHERE watch_id=? AND EXISTS(SELECT 1 FROM watches WHERE id=? AND url<>?)",
                         params![id, id, url])?;
                     let changed = tx.execute(
@@ -348,15 +373,15 @@ impl Store {
                      total_songs=CASE WHEN url=?1 THEN total_songs END,
                      total_albums=CASE WHEN url=?1 THEN total_albums END,
                      label=?, url=?, enabled=?, status=?, phase=?,
-                     revision=revision+1, next_scan=0 WHERE id=?",
-                    params![url, label, url, enabled, status, phase, id],
+                     revision=revision+1, next_scan=0, interval_minutes=coalesce(?,interval_minutes) WHERE id=?",
+                    params![url, label, url, enabled, status, phase, interval_minutes, id],
                     )?;
                     tx.commit()?;
                     Ok(changed)
                 }
                 None => db.execute(
-                    "INSERT INTO watches(label, url, enabled, status, phase, new_only) VALUES (?, ?, ?, ?, ?, ?)",
-                    params![label, url, enabled, status, phase, new_only],
+                    "INSERT INTO watches(label, url, enabled, status, phase, new_only, interval_minutes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params![label, url, enabled, status, phase, new_only, interval_minutes.unwrap_or(DEFAULT_INTERVAL_MINUTES)],
                 ),
             }
         }).await?;
@@ -401,7 +426,7 @@ impl Store {
             .await?)
     }
 
-    pub async fn finish(&self, watch: Watch, result: ScanResult, delay: i64) -> Result<()> {
+    pub async fn finish(&self, watch: Watch, result: ScanResult) -> Result<()> {
         let phase = if !watch.enabled {
             "paused"
         } else if result.success {
@@ -418,7 +443,9 @@ impl Store {
                     params![watch.id, AUTOMATIC_QUEUED, AUTOMATIC_DOWNLOADING],
                 )?;
                 tx.execute(
-                    "UPDATE watches SET status=?, phase=?, next_scan=CASE WHEN ? THEN next_scan ELSE ? END,
+                    "UPDATE watches SET status=?, phase=?, next_scan=CASE WHEN ? THEN next_scan
+                            WHEN ? THEN unixepoch()+interval_minutes*60
+                            ELSE unixepoch()+min(interval_minutes*60,900) END,
                         source_name=coalesce(?, source_name), baseline=coalesce(?, baseline),
                         artwork=coalesce(?, artwork),
                         total_songs=coalesce(?, total_songs), total_albums=coalesce(?, total_albums)
@@ -427,7 +454,7 @@ impl Store {
                         result.status,
                         phase,
                         watch.enabled && watch.count_only,
-                        now().saturating_add(delay),
+                        result.success,
                         result.source_name,
                         result.baseline,
                         result.artwork,
@@ -455,6 +482,7 @@ mod tests {
         store.0.call(|db| {
             db.execute_batch(
                 "PRAGMA user_version=9;
+                 ALTER TABLE watches DROP COLUMN interval_minutes;
                  INSERT INTO watches(id,label,url,enabled,status,phase,catalog_ready,next_scan)
                  VALUES
                      (1,'Old artist','https://music.youtube.com/@Chenomio',1,'Ready','complete',1,9999999999),
@@ -474,11 +502,80 @@ mod tests {
         let paused = reopened.claim().await?.context("paused metadata refresh")?;
         assert_eq!(paused.id, 2);
         assert!(paused.count_only);
+        assert_eq!(paused.interval_minutes, DEFAULT_INTERVAL_MINUTES);
         let active = reopened.claim().await?.context("active metadata refresh")?;
         assert_eq!(active.id, 1);
         assert!(active.count_only);
         assert!(reopened.claim().await?.is_none());
         assert_eq!(reopened.tracks(1, true).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interval_edits_reschedule_the_watch_and_apply_to_in_flight_scans() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let store = Store::open(data.path()).await?;
+        let url = "https://music.youtube.com/@Example";
+        store
+            .save(None, "Artist".into(), url.into(), true, false, Some(60))
+            .await?;
+        let active = store.claim().await?.context("initial scan")?;
+        assert_eq!(active.interval_minutes, 60);
+
+        store
+            .save(
+                Some(active.id),
+                "Artist".into(),
+                url.into(),
+                true,
+                false,
+                Some(90),
+            )
+            .await?;
+        assert_eq!(store.watch(active.id).await?.unwrap().phase, "running");
+        let start = now();
+        store
+            .catalog_complete(&active, std::collections::HashSet::new())
+            .await?;
+        store
+            .finish(
+                active,
+                ScanResult {
+                    status: "Done".into(),
+                    success: true,
+                    source_name: None,
+                    artwork: None,
+                    baseline: None,
+                    counts: Some((0, 0)),
+                },
+            )
+            .await?;
+        let scheduled = store
+            .0
+            .call(|db| {
+                db.query_row("SELECT next_scan FROM watches WHERE id=1", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await?;
+        assert!((start + 90 * 60..=now() + 90 * 60).contains(&scheduled));
+
+        store
+            .save(Some(1), "Artist".into(), url.into(), true, false, Some(180))
+            .await?;
+        let rescheduled = store
+            .0
+            .call(|db| {
+                db.query_row("SELECT next_scan FROM watches WHERE id=1", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await?;
+        assert_eq!(rescheduled, scheduled + 90 * 60);
+        let watch = store.watch(1).await?.unwrap();
+        assert_eq!(watch.interval_minutes, 180);
+        assert_eq!(watch.phase, "complete");
+        assert!(store.claim().await?.is_none());
         Ok(())
     }
 
@@ -493,6 +590,7 @@ mod tests {
                 "https://music.youtube.com/@Chenomio".into(),
                 true,
                 false,
+                None,
             )
             .await?;
         let first = store.claim().await?.context("watch to scan")?;
@@ -508,7 +606,6 @@ mod tests {
                     baseline: None,
                     counts: None,
                 },
-                3600,
             )
             .await?;
         let scheduled: i64 = store
@@ -537,7 +634,6 @@ mod tests {
                     baseline: None,
                     counts: Some((10, 10)),
                 },
-                60,
             )
             .await?;
         let watch = store.watch(1).await?.unwrap();
@@ -578,6 +674,7 @@ mod tests {
                 original.url.clone(),
                 false,
                 false,
+                None,
             )
             .await?;
         store
@@ -591,7 +688,6 @@ mod tests {
                     baseline: Some("stale".into()),
                     counts: Some((8, 1)),
                 },
-                3600,
             )
             .await?;
         let watches = Store::open(data.path()).await?.page(0).await?;

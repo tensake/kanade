@@ -31,10 +31,6 @@ async fn main() -> Result<()> {
     fs2::FileExt::try_lock_exclusive(&worker_lock)
         .context("Another Audio Audit process is already using this data directory")?;
 
-    let interval = setting("POLL_SECONDS", "21600")
-        .parse::<i64>()
-        .context("POLL_SECONDS must be an integer")?
-        .max(60);
     let store = store::Store::open(&data).await?;
     let cookies = cookies::YouTubeCookies::new(&data);
     let library = worker::Library::new(
@@ -58,7 +54,6 @@ async fn main() -> Result<()> {
         catalog::Catalog::new()?,
         library,
         doctor,
-        interval,
     ));
     let server = axum::serve(listener, web::router(app)).with_graceful_shutdown(shutdown());
     let result = tokio::select! {

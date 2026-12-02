@@ -407,7 +407,6 @@ pub async fn run(
     mut catalog: Catalog,
     mut library: Library,
     doctor: doctor::Doctor,
-    interval: i64,
 ) {
     let mut index = LibraryIndex::default();
     loop {
@@ -456,13 +455,8 @@ pub async fn run(
                 if !result.success {
                     eprintln!("watch {}: {}", watch.id, result.status);
                 }
-                let delay = if result.success {
-                    interval
-                } else {
-                    interval.min(900)
-                };
                 loop {
-                    match store.finish(watch.clone(), result.clone(), delay).await {
+                    match store.finish(watch.clone(), result.clone()).await {
                         Ok(()) => break,
                         Err(error) => {
                             eprintln!("Save scan result: {error:#}");

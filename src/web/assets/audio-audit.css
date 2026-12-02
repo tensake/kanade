@@ -43,6 +43,9 @@ body { margin: 0; }
     align-items: start;
     gap: .85rem 1rem;
 }
+.watch-interval-fields { min-inline-size: 0; }
+.add-form .watch-interval-fields { grid-column: 1 / -1; max-inline-size: 28rem; }
+.watch-interval-custom:not([hidden]) { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; margin-block-start: .75rem; }
 .add-options { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
 .new-only-option p { margin: 0; color: var(--ak-muted); font-size: .85rem; }
 .app .ak-input { inline-size: 100%; min-block-size: 3rem; font-size: max(1rem, 1em); }

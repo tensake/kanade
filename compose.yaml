@@ -16,7 +16,6 @@ services:
       - ${MUSIC_HOST_DIR:-./music}:/music
       - watcher-data:/data
     environment:
-      POLL_SECONDS: "21600"
       MUSIC_LAYOUT: "{artist}/{album}/{song}"
 
 volumes:

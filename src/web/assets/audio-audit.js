@@ -7,6 +7,26 @@ document.addEventListener("submit", event => {
     dialog.showModal();
 });
 
+for (const fields of document.querySelectorAll("[data-watch-interval-fields]")) {
+    const interval = fields.querySelector('[name="interval"]');
+    const custom = fields.querySelector("[data-custom-interval]");
+    const value = custom.querySelector('[name="custom_interval"]');
+    const unit = custom.querySelector('[name="interval_unit"]');
+    const maxMinutes = Number(value.max);
+
+    function updateInterval() {
+        const isCustom = interval.value === "custom";
+        custom.hidden = !isCustom;
+        value.disabled = unit.disabled = !isCustom;
+        value.required = isCustom;
+        value.max = unit.value === "hours" ? Math.floor(maxMinutes / 60) : maxMinutes;
+    }
+
+    interval.addEventListener("change", updateInterval);
+    unit.addEventListener("change", updateInterval);
+    updateInterval();
+}
+
 const watchList = document.querySelector("[data-watch-list]");
 if (watchList) {
     const rows = new Map(Array.from(watchList.querySelectorAll("[data-watch-id]"), row => [
@@ -15,6 +35,7 @@ if (watchList) {
             title: row.querySelector("[data-watch-title]"),
             alias: row.querySelector("[data-watch-alias]"),
             counts: row.querySelector("[data-watch-counts]"),
+            interval: row.querySelector("[data-watch-interval]"),
             badge: row.querySelector("[data-watch-status] .ak-badge"),
             error: row.querySelector("[data-watch-error]"),
             edit: row.querySelector("[data-edit-watch] button"),
@@ -42,6 +63,7 @@ if (watchList) {
                 row.edit.setAttribute("aria-label", `Edit ${watch.name}`);
                 updateText(row.alias, watch.alias);
                 updateText(row.counts, watch.counts);
+                updateText(row.interval, watch.interval);
                 row.alias.hidden = !watch.alias;
                 row.badge.dataset.tone = watch.tone;
                 updateText(row.badge, watch.status);

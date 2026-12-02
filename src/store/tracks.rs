@@ -326,6 +326,7 @@ mod tests {
                     .into(),
                 true,
                 false,
+                None,
             )
             .await?;
         let watch = store.claim().await?.expect("watch ready to scan");

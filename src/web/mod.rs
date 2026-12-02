@@ -25,7 +25,7 @@ use crate::{
     catalog::source::Source,
     cookies::{MAX_COOKIE_BYTES, YouTubeCookies},
     settings::{AudioFormat, DownloadSettings, SidecarSettings},
-    store::{PAGE_SIZE, Store, Watch},
+    store::{DEFAULT_INTERVAL_MINUTES, PAGE_SIZE, Store, Watch},
 };
 
 #[derive(Clone)]
@@ -50,6 +50,42 @@ struct WatchForm {
     label: String,
     enabled: Option<String>,
     new_only: Option<String>,
+    interval: Option<String>,
+    custom_interval: Option<String>,
+    interval_unit: Option<String>,
+}
+
+const INTERVAL_PRESETS: [u32; 6] = [60, 180, 360, 720, 1440, 2880];
+
+impl WatchForm {
+    fn interval_minutes(&self) -> Result<Option<u32>, &'static str> {
+        let Some(interval) = self.interval.as_deref() else {
+            return Ok(None);
+        };
+        if interval == "custom" {
+            let multiplier = match self.interval_unit.as_deref() {
+                Some("minutes") => 1,
+                Some("hours") => 60,
+                _ => return Err("Choose minutes or hours for the custom interval."),
+            };
+            return self
+                .custom_interval
+                .as_deref()
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .and_then(|value| value.checked_mul(multiplier))
+                .filter(|&minutes| minutes > 0)
+                .map(Some)
+                .ok_or(
+                    "Enter a positive whole number of minutes or hours for the custom interval.",
+                );
+        }
+        interval
+            .parse::<u32>()
+            .ok()
+            .filter(|minutes| INTERVAL_PRESETS.contains(minutes))
+            .map(Some)
+            .ok_or("Choose a scan interval from the list.")
+    }
 }
 
 #[derive(Deserialize)]
@@ -261,6 +297,46 @@ fn WatchFields(
     }
 }
 
+#[component]
+fn WatchInterval(minutes: u32) -> impl IntoView {
+    let custom = !INTERVAL_PRESETS.contains(&minutes);
+    let in_hours = minutes.is_multiple_of(60);
+    let custom_value = custom.then(|| (if in_hours { minutes / 60 } else { minutes }).to_string());
+    let options = INTERVAL_PRESETS.into_iter().map(|value| view! {
+        <option value=value.to_string() selected=value == minutes>{format!("{}h", value / 60)}</option>
+    }).collect_view();
+    view! {
+        <div class="watch-interval-fields" data-watch-interval-fields="">
+            <Field label="Check for updates">
+                <select class="ak-input" name="interval" required>
+                    {options}
+                    <option value="custom" selected=custom>"Custom"</option>
+                </select>
+            </Field>
+            <div class="watch-interval-custom" data-custom-interval="">
+                <Field label="Custom interval">
+                    <input class="ak-input" name="custom_interval" type="number" min="1"
+                        max=u32::MAX.to_string() step="1" inputmode="numeric" value=custom_value />
+                </Field>
+                <Field label="Unit">
+                    <select class="ak-input" name="interval_unit">
+                        <option value="minutes" selected=!in_hours>"Minutes"</option>
+                        <option value="hours" selected=in_hours>"Hours"</option>
+                    </select>
+                </Field>
+            </div>
+        </div>
+    }
+}
+
+fn watch_interval(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("Every {minutes}m"),
+        (hours, 0) => format!("Every {hours}h"),
+        (hours, minutes) => format!("Every {hours}h {minutes}m"),
+    }
+}
+
 fn watch_name(watch: &Watch) -> String {
     if let Some(name) = &watch.source_name {
         return name.clone();
@@ -300,6 +376,7 @@ fn EditFields(watch: Watch, in_dialog: bool) -> impl IntoView {
     view! {
         <form id=form_id.clone() class="ak-stack" method="post" action=format!("/edit/{id}") aria-label="Edit watch">
             <WatchFields url=watch.url label=watch.label hint_id=format!("watch-link-{id}") autofocus=in_dialog />
+            <WatchInterval minutes=watch.interval_minutes />
             <Checkbox name="enabled" label="Enabled" checked=watch.enabled />
         </form>
         <div class="edit-actions">
@@ -334,6 +411,7 @@ fn WatchCard(watch: Watch) -> impl IntoView {
     let id = watch.id;
     let name = watch_name(&watch);
     let counts = watch_counts(&watch);
+    let interval = watch_interval(watch.interval_minutes);
     let alias = (!watch.label.is_empty() && watch.label != name).then(|| watch.label.clone());
     let alias_hidden = alias.is_none();
     let edit_label = format!("Edit {name}");
@@ -355,7 +433,11 @@ fn WatchCard(watch: Watch) -> impl IntoView {
                 <div class="watch-type">{kind}</div>
                 <h3><Link href=format!("/watches/{id}") class="watch-title"><span data-watch-title="">{name}</span></Link></h3>
                 <p class="watch-alias" data-watch-alias="" hidden=alias_hidden>{alias}</p>
-                <p class="watch-counts" data-watch-counts="">{counts}</p>
+                <p class="watch-counts">
+                    <span data-watch-counts="">{counts}</span>
+                    <span aria-hidden="true">" · "</span>
+                    <span data-watch-interval="">{interval}</span>
+                </p>
             </div>
             <div class="watch-status" data-watch-status="" aria-live="polite">
                 <Badge tone=tone>{status}</Badge>
@@ -381,6 +463,7 @@ struct WatchStatus {
     name: String,
     alias: String,
     counts: String,
+    interval: String,
     status: &'static str,
     tone: &'static str,
     error: Option<String>,
@@ -397,6 +480,7 @@ async fn watch_status(State(app): State<App>, Query(paging): Query<Paging>) -> R
                     let name = watch_name(&watch);
                     WatchStatus {
                         counts: watch_counts(&watch),
+                        interval: watch_interval(watch.interval_minutes),
                         id: watch.id,
                         alias: if watch.label == name {
                             String::new()
@@ -453,6 +537,7 @@ async fn dashboard(
                 <Section title="Add a watch" class="add-section">
                     <form method="post" action="/add" class="add-form" aria-label="Add a watch">
                         <WatchFields url=String::new() label=String::new() hint_id="add-link-hint".to_owned() />
+                        <WatchInterval minutes=DEFAULT_INTERVAL_MINUTES />
                         <div class="add-options">
                             <div class="new-only-option">
                                 <Checkbox name="new_only" label="Only download new songs" attr:aria-describedby="new-only-hint" />
@@ -748,6 +833,10 @@ async fn save_watch(
             "Use a display name of 120 characters or fewer.",
         );
     }
+    let interval = match watch.interval_minutes() {
+        Ok(interval) => interval,
+        Err(error) => return message(StatusCode::BAD_REQUEST, theme, error),
+    };
     match app
         .store
         .save(
@@ -756,6 +845,7 @@ async fn save_watch(
             source.url(),
             enabled,
             watch.new_only.is_some(),
+            interval,
         )
         .await
     {
