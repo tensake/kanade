@@ -1,4 +1,4 @@
-const pagePath = /^(?:\/|\/library\/songs|\/search|\/doctor|\/watches(?:\/\d+)?|\/settings(?:\/(?:downloads|appearance))?|\/appearance|\/edit\/\d+)$/;
+const pagePath = /^(?:\/|\/library\/songs|\/search|\/doctor|\/direct-download|\/watches(?:\/\d+)?|\/settings(?:\/(?:downloads|appearance))?|\/appearance|\/edit\/\d+)$/;
 
 function enableSearchHistory(form) {
     const input = form.elements.q;
@@ -92,12 +92,12 @@ export function enableNavigation(mountPage) {
     const primaryLinks = [...sidebar.querySelectorAll(".app-nav [data-ak-nav-item]")];
     const compactViewport = matchMedia("(max-width: 42rem)");
     const sidebarKey = "librarian.sidebar-collapsed";
-    let sidebarPreference;
-    try { sidebarPreference = localStorage.getItem(sidebarKey); } catch {}
+    const layout = document.documentElement;
+    let sidebarPreference = layout.dataset.sidebarPreference;
 
     function updateSidebarLayout() {
         const collapsed = sidebarPreference == null ? compactViewport.matches : sidebarPreference === "true";
-        app.toggleAttribute("data-sidebar-collapsed", collapsed);
+        layout.toggleAttribute("data-sidebar-collapsed", collapsed);
         toggle.setAttribute("aria-expanded", String(!collapsed));
         watchPanel.inert = collapsed;
         for (const link of primaryLinks) {
@@ -108,13 +108,12 @@ export function enableNavigation(mountPage) {
 
     toggle.addEventListener("click", () => {
         app.setAttribute("data-sidebar-animate", "");
-        sidebarPreference = String(!app.hasAttribute("data-sidebar-collapsed"));
+        sidebarPreference = String(!layout.hasAttribute("data-sidebar-collapsed"));
         try { localStorage.setItem(sidebarKey, sidebarPreference); } catch {}
         updateSidebarLayout();
     });
     compactViewport.addEventListener("change", updateSidebarLayout);
     updateSidebarLayout();
-    toggle.hidden = false;
 
     function hideBrokenCover(image) {
         if (image.matches(".app-watch-cover img")) image.hidden = true;
@@ -132,17 +131,24 @@ export function enableNavigation(mountPage) {
             else link.removeAttribute("aria-current");
         }
 
-        const watches = sidebar.querySelector("[data-app-watches]");
         const nextWatches = nextSidebar.querySelector("[data-app-watches][data-watches-loaded]");
         if (!nextWatches) {
-            watches.querySelector('[aria-current="page"]')?.removeAttribute("aria-current");
+            sidebar.querySelector('[data-app-watches] [aria-current="page"]')?.removeAttribute("aria-current");
             return;
         }
+        updateWatches(nextWatches);
+    }
+
+    function updateWatches(nextWatches) {
+        const watches = sidebar.querySelector("[data-app-watches]");
         const offset = watches.scrollTop;
         const list = watches.querySelector(".app-watch-nav > ul");
         const nextList = nextWatches.querySelector(".app-watch-nav > ul");
         if (list && nextList) {
+            if (list.isEqualNode(nextList)) return;
+            const focused = list.contains(document.activeElement) && document.activeElement.getAttribute("href");
             list.replaceWith(nextList);
+            if (focused) nextList.querySelector(`a[href="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
             watches.scrollTop = offset;
         } else {
             watches.replaceWith(nextWatches);
@@ -150,6 +156,7 @@ export function enableNavigation(mountPage) {
         }
     }
     let request;
+    let watchRequest;
     let inFlightMethod;
     let sequence = 0;
     let current = 0;
@@ -187,7 +194,7 @@ export function enableNavigation(mountPage) {
         try {
             const response = await fetch(url, {
                 method, body, headers: { Accept: "text/html" },
-                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(url.pathname === "/direct-download/preview" ? 200000 : 30000)]),
             });
             const target = new URL(response.url);
             if (target.origin !== location.origin || !response.headers.get("Content-Type")?.startsWith("text/html")) {
@@ -217,9 +224,9 @@ export function enableNavigation(mountPage) {
             mountPage();
             window.dispatchEvent(new Event("audio-audit:navigated"));
             if (!refresh) {
-                const heading = outlet.querySelector("main h1") ?? outlet.querySelector("main");
+                const heading = outlet.querySelector("[data-nav-focus]") ?? outlet.querySelector("main h1") ?? outlet.querySelector("main");
                 if (heading) {
-                    heading.tabIndex = -1;
+                    if (!heading.matches("[data-nav-focus]")) heading.tabIndex = -1;
                     heading.focus({ preventScroll: true });
                 }
                 if (pop !== undefined && scroll.has(current)) {
@@ -288,5 +295,27 @@ export function enableNavigation(mountPage) {
     });
     window.addEventListener("audio-audit:refresh-view", () => {
         void navigate(new URL(location.href), { refresh: true });
+    });
+    window.addEventListener("audio-audit:watch-played", async () => {
+        watchRequest?.abort();
+        const controller = new AbortController();
+        watchRequest = controller;
+        try {
+            const response = await fetch("/watches/sidebar", {
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+            });
+            if (!response.ok) return;
+            const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+            const watches = doc.querySelector("[data-app-watches][data-watches-loaded]");
+            if (!watches || controller.signal.aborted) return;
+            for (const link of watches.querySelectorAll("a[href]")) {
+                if (link.getAttribute("href") === location.pathname) link.setAttribute("aria-current", "page");
+            }
+            updateWatches(watches);
+        } catch {
+            // Keep the current list until navigation or the next playback refresh.
+        } finally {
+            if (watchRequest === controller) watchRequest = undefined;
+        }
     });
 }

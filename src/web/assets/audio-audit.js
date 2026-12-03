@@ -2,6 +2,15 @@ import { updateChart } from "./aikyatchi.js";
 import { enableNavigation } from "./navigation.js";
 
 let pageController;
+let latestDoctorRuns;
+let latestActivity;
+const doctorPhases = {
+    queued_analysis: "Analysis queued",
+    analyzing: "Analyzing",
+    review: "Awaiting review",
+    queued_optimization: "Optimization queued",
+    optimizing: "Optimizing",
+};
 
 function mountPage() {
     pageController?.abort();
@@ -45,6 +54,45 @@ function bindPage(signal) {
         }
     }
 
+    const taskPage = document.querySelector("[data-app-view] [data-task-list]");
+    if (taskPage) {
+        const renderTasks = taskRenderer(taskPage);
+        function renderPageTasks() {
+            if (!latestActivity) return;
+            const isDownload = taskPage.dataset.taskList === "download";
+            const watcher = latestActivity.watcher;
+            renderTasks(isDownload ? latestActivity.downloads.map(({ task, cancel_id }) => ({
+                ...task, cancelId: cancel_id,
+            })) : watcher && (location.pathname === "/watches" || location.pathname === watcher.href) ? [watcher] : []);
+        }
+        listen(window, "task-activity-updated", renderPageTasks);
+        renderPageTasks();
+    }
+    const artistMetrics = document.querySelector("[data-artist-metrics]");
+    if (artistMetrics) {
+        void fetch(artistMetrics.dataset.artistMetrics, {
+            headers: { Accept: "text/html" },
+            signal: AbortSignal.timeout(18000),
+        }).then(async response => {
+            if (!response.ok) return;
+            const page = new DOMParser().parseFromString(await response.text(), "text/html");
+            const metrics = page.querySelector(".watch-metrics");
+            if (metrics && !signal.aborted) artistMetrics.replaceChildren(metrics);
+        }).catch(() => {});
+    }
+    const lookup = document.querySelector("[data-direct-lookup]");
+    if (lookup) {
+        const status = document.querySelector("[data-direct-looking]");
+        const outlet = lookup.closest("[data-app-view]");
+        const observer = new MutationObserver(() => {
+            const pending = outlet.hasAttribute("aria-busy");
+            status.hidden = !pending;
+            lookup.querySelector("button[type=submit]").disabled = pending;
+        });
+        observer.observe(outlet, { attributes: true, attributeFilter: ["aria-busy"] });
+        signal.addEventListener("abort", () => observer.disconnect(), { once: true });
+    }
+
     listen(document, "submit", event => {
         const form = event.target;
         if (!form.matches("[data-edit-watch]")) return;
@@ -63,7 +111,6 @@ function bindPage(signal) {
 
         function updateInterval() {
             const isCustom = interval.value === "custom";
-            custom.hidden = !isCustom;
             value.disabled = unit.disabled = !isCustom;
             value.required = isCustom;
             value.max = unit.value === "hours" ? Math.floor(maxMinutes / 60) : maxMinutes;
@@ -174,18 +221,24 @@ function bindPage(signal) {
         let settledIndex = 0;
 
         const end = () => Math.max(0, shelf.scrollWidth - shelf.clientWidth);
-        const step = () => cards.length > 1 ? cards[1].offsetLeft - cards[0].offsetLeft : shelf.clientWidth;
+        const step = () => cards.length > 1
+            ? cards[1].getBoundingClientRect().left - cards[0].getBoundingClientRect().left
+            : shelf.clientWidth;
 
         function updateControls() {
-            controls.hidden = end() < 1;
-            previous.setAttribute("aria-disabled", String(shelf.scrollLeft < 1));
-            next.setAttribute("aria-disabled", String(end() - shelf.scrollLeft < 1));
+            const maxOffset = end();
+            controls.hidden = maxOffset <= 1;
+            previous.setAttribute("aria-disabled", String(shelf.scrollLeft <= 1));
+            next.setAttribute("aria-disabled", String(maxOffset - shelf.scrollLeft <= 1));
         }
 
         function scrollReleases(direction, button) {
             if (button.getAttribute("aria-disabled") === "true") return;
             const cardWidth = step();
-            const visibleCards = Math.max(1, Math.floor((shelf.clientWidth + 1) / cardWidth));
+            const card = cards[0].getBoundingClientRect();
+            const track = shelf.getBoundingClientRect();
+            const inset = card.left - track.left + shelf.scrollLeft;
+            const visibleCards = Math.max(1, 1 + Math.floor((track.width - 2 * inset - card.width + 1) / cardWidth));
             const offset = pendingOffset ?? shelf.scrollLeft;
             pendingOffset = Math.max(0, Math.min(end(), offset + direction * visibleCards * cardWidth));
             shelf.scrollTo({ left: pendingOffset });
@@ -220,6 +273,10 @@ function bindPage(signal) {
     const trackList = document.querySelector("[data-track-list]");
     if (trackList) {
         const downloadAll = document.querySelector(".watch-download-all");
+        const releaseCards = Array.from(trackList.querySelectorAll("[data-release-track-ids]"), link => ({
+            link,
+            ids: link.dataset.releaseTrackIds.split(" ").map(Number),
+        }));
         const rows = new Map();
         for (const row of trackList.querySelectorAll("[data-track-id]")) {
             const id = Number(row.dataset.trackId);
@@ -253,11 +310,32 @@ function bindPage(signal) {
                     for (const row of rows.get(track.id) ?? []) {
                         if (row.badge.textContent !== track.label) row.badge.textContent = track.label;
                         row.badge.dataset.tone = track.tone;
-                    setTrackPlayback(row.play, track);
+                        setTrackPlayback(row.play, track);
                         row.download.hidden = !track.downloadable;
                         row.error.hidden = !track.error;
                         const error = row.error.firstElementChild;
                         if (error.textContent !== (track.error ?? "")) error.textContent = track.error ?? "";
+                    }
+                }
+                if (releaseCards.length) {
+                    const playable = new Map(tracks.filter(track => track.playback).map(track => [track.id, track]));
+                    for (const { link, ids } of releaseCards) {
+                        const track = ids.map(id => playable.get(id)).find(Boolean);
+                        if (!track) {
+                            link.removeAttribute("href");
+                            link.removeAttribute("aria-label");
+                            link.setAttribute("aria-disabled", "true");
+                        } else if (link.getAttribute("href") !== track.playback) {
+                            const source = rows.get(track.id)?.[0].play;
+                            if (!source) continue;
+                            link.setAttribute("href", track.playback);
+                            link.removeAttribute("aria-disabled");
+                            link.setAttribute("aria-label", source.getAttribute("aria-label"));
+                            link.dataset.title = source.dataset.title;
+                            link.dataset.artist = source.dataset.artist;
+                            link.dataset.mime = track.mime ?? "";
+                            setPlaybackArtwork(link.querySelector(".track-thumbnail"), track.playback);
+                        }
                     }
                 }
             } catch {
@@ -317,8 +395,12 @@ function bindPage(signal) {
         link.setAttribute("href", track.playback);
         link.dataset.mime = track.mime ?? "";
         link.hidden = false;
-        const src = track.playback.replace("/library/audio/", "/library/artwork/");
-        const artwork = link.parentElement.querySelector("[data-song-artwork]");
+        setPlaybackArtwork(link.parentElement, track.playback);
+    }
+
+    function setPlaybackArtwork(cover, playback) {
+        const src = playback.replace("/library/audio/", "/library/artwork/");
+        const artwork = cover.querySelector("[data-song-artwork]");
         if (artwork) {
             if (!artwork.hasAttribute("data-local-artwork")) artwork.dataset.artworkFallback = src;
             else if (artwork.getAttribute("src") !== src) {
@@ -333,7 +415,7 @@ function bindPage(signal) {
             img.width = img.height = 80;
             img.loading = "lazy";
             img.src = src;
-            link.before(img);
+            cover.prepend(img);
         }
     }
 
@@ -400,7 +482,6 @@ function bindPage(signal) {
         }
 
         renderWatches();
-        whenVisible(watchGrid, () => staggerWatches(0));
         const resize = new ResizeObserver(renderWatches);
         resize.observe(watchGrid);
         button.addEventListener("click", event => {
@@ -418,7 +499,6 @@ function bindPage(signal) {
         const status = document.querySelector("[data-storage-status]");
         const apply = storageRange.querySelector("[data-storage-apply]");
         let pending;
-        apply.hidden = true;
         storageRange.addEventListener("change", async event => {
             if (event.target.name !== "days") return;
             const days = event.target.value;
@@ -450,11 +530,11 @@ function bindPage(signal) {
                 const page = new URL(location.href);
                 page.searchParams.set("days", days);
                 history.replaceState(history.state, "", page);
-                apply.hidden = true;
+                apply.removeAttribute("data-storage-retry");
                 status.textContent = `Showing ${days} days of storage history.`;
             } catch {
                 if (pending !== request) return;
-                apply.hidden = false;
+                apply.setAttribute("data-storage-retry", "");
                 status.classList.remove("ak-visually-hidden");
                 status.textContent = "Could not load this range. Use Apply range to retry.";
             } finally {
@@ -489,8 +569,7 @@ function bindPage(signal) {
         const alert = element("doctor-error");
         const job = element("doctor-job");
         const progress = element("doctor-progress");
-        const bar = progress.querySelector("progress");
-        const fill = progress.querySelector(".ak-progress-fill");
+        const updateProgress = progressRenderer(progress.querySelector("[data-task-progress]"));
         const formatNumber = new Intl.NumberFormat();
         const n = value => formatNumber.format(value);
         const phaseLabels = {
@@ -654,18 +733,13 @@ function bindPage(signal) {
             if (phaseChanged) element("doctor-phase").textContent = next.stopping ? "Stopping Doctor…" : phaseLabels[next.phase];
             const analyzing = ["queued_analysis", "analyzing"].includes(next.phase);
             progress.hidden = !active.has(next.phase);
+            if (progress.hidden) updateProgress(null, 100, "", false);
             if (!progress.hidden) {
                 const checking = analyzing && next.duplicate_candidates > 0;
                 const total = checking ? next.duplicate_candidates : analyzing ? next.songs : next.planned;
                 const count = checking ? next.fingerprinted : analyzing ? next.analyzed : next.processed;
                 const progressLabel = checking ? "checked for duplicates" : analyzing ? "analyzed" : "processed";
-                bar.max = Math.max(1, total);
-                if (total) bar.value = count;
-                else bar.removeAttribute("value");
-                bar.setAttribute("aria-label", analyzing ? "Analysis progress" : "Optimization progress");
-                if (!total) fill.style.removeProperty("--ak-progress-value");
-                else fill.style.setProperty("--ak-progress-value", `${count / total * 100}%`);
-                progress.classList.toggle("doctor-indeterminate", !total);
+                updateProgress(total ? count : null, total, analyzing ? "Analysis progress" : "Optimization progress");
                 element("doctor-progress-caption").textContent = total ?
                     `${n(count)} of ${n(total)} songs ${progressLabel}` :
                     (next.phase.startsWith("queued") ? "Waiting for the music worker…" : "Finding songs…");
@@ -844,19 +918,8 @@ function bindPage(signal) {
         const empty = doctorRuns.querySelector("[data-doctor-runs-empty]");
         const message = doctorRuns.querySelector("[data-doctor-runs-message]");
         const resume = document.querySelector("[data-doctor-resume]");
-        const showReviews = doctorRuns.dataset.doctorRuns === "open";
         const rows = new Map();
         const formatNumber = new Intl.NumberFormat();
-        const phases = {
-            queued_analysis: "Analysis queued",
-            analyzing: "Analyzing",
-            review: "Awaiting review",
-            queued_optimization: "Optimization queued",
-            optimizing: "Optimizing",
-        };
-        let timer;
-        let refreshing = false;
-        let revision = 0;
 
         function scopeHref(watch) {
             return `/doctor?scope=${watch ?? "all"}`;
@@ -883,8 +946,7 @@ function bindPage(signal) {
                 if (!resume.hidden) resume.querySelector("a").href = scopeHref(latest.watch);
             }
 
-            const visible = runs.filter(run => showReviews || run.phase !== "review");
-            const ids = new Set(visible.map(run => run.id));
+            const ids = new Set(runs.map(run => run.id));
             for (const [id, row] of rows) {
                 if (ids.has(id)) continue;
                 clearTimeout(row.timeout);
@@ -892,7 +954,7 @@ function bindPage(signal) {
                 rows.delete(id);
             }
             let next = list.firstElementChild;
-            for (const run of visible) {
+            for (const run of runs) {
                 let row = rows.get(run.id);
                 if (!row) {
                     const element = template.content.firstElementChild.cloneNode(true);
@@ -913,7 +975,7 @@ function bindPage(signal) {
                 next = row.element.nextElementSibling;
                 const stopping = row.stopRequested || run.stopping;
                 const phase = row.element.querySelector("[data-doctor-run-phase]");
-                const label = stopping ? "Stopping…" : phases[run.phase];
+                const label = stopping ? "Stopping…" : doctorPhases[run.phase];
                 if (phase.textContent !== label) phase.textContent = label;
                 phase.parentElement.dataset.tone = stopping || run.phase === "review" ? "warning" : "info";
                 const count = row.element.querySelector("[data-doctor-run-count]");
@@ -923,31 +985,7 @@ function bindPage(signal) {
                 row.button.disabled = stopping || row.requesting;
                 if (row.button.disabled && row.deadline) setArmed(row, false);
             }
-            empty.hidden = visible.length !== 0;
-            doctorRuns.hidden = !showReviews && visible.length === 0;
-        }
-
-        function schedule(delay) {
-            clearTimeout(timer);
-            timer = setTimeout(refresh, delay);
-        }
-
-        async function refresh() {
-            if (document.hidden || refreshing) return;
-            refreshing = true;
-            const requestedRevision = revision;
-            try {
-                const response = await fetch("/doctor/runs", { signal: AbortSignal.timeout(5000) });
-                if (response.ok) {
-                    const runs = await response.json();
-                    if (revision === requestedRevision) render(runs);
-                }
-            } catch {
-                // Keep the latest successful snapshot until the next poll.
-            } finally {
-                refreshing = false;
-                schedule(requestedRevision !== revision ? 0 : rows.size ? 1000 : 3000);
-            }
+            empty.hidden = runs.length !== 0;
         }
 
         async function stop(id, row) {
@@ -971,20 +1009,168 @@ function bindPage(signal) {
             }
         }
 
-        listen(window, "doctor-runs-changed", () => {
-            revision++;
-            schedule(0);
-        });
-        listen(document, "visibilitychange", () => {
-            if (!document.hidden) schedule(0);
-        });
+        listen(window, "doctor-runs-updated", () => render(latestDoctorRuns));
         listen(window, "pagehide", () => {
             for (const row of rows.values()) setArmed(row, false);
         });
-        listen(window, "pageshow", event => { if (event.persisted) schedule(0); });
-        void refresh();
+        if (latestDoctorRuns) render(latestDoctorRuns);
     }
+}
+
+function progressRenderer(root) {
+    const bar = root.querySelector(".task-progress-bar progress");
+    const fill = root.querySelector(".ak-progress-fill");
+    const spinner = root.querySelector(".task-progress-spinner");
+    const ring = root.querySelector(".task-progress-ring");
+    const ringProgress = ring?.querySelector("progress");
+    const caption = ring?.querySelector("[data-task-percent]");
+
+    return (value, max, label, visible = true) => {
+        const unknown = value == null;
+        spinner.toggleAttribute("data-ak-spinner-paused", !visible || !unknown);
+        if (!visible) return;
+        root.toggleAttribute("data-indeterminate", unknown);
+        if (unknown) {
+            spinner.querySelector("progress").setAttribute("aria-label", label);
+            return;
+        }
+        max = Math.max(1, max);
+        value = Math.max(0, Math.min(max, value));
+        const percent = value / max * 100;
+        bar.max = max;
+        bar.value = value;
+        bar.setAttribute("aria-label", label);
+        fill.style.setProperty("--ak-progress-value", `${percent}%`);
+        if (ringProgress) {
+            ringProgress.max = max;
+            ringProgress.value = value;
+            ringProgress.setAttribute("aria-label", label);
+            ring.style.setProperty("--task-ring-value", percent);
+            const text = `${Math.round(percent)}%`;
+            ringProgress.setAttribute("aria-valuetext", text);
+            if (caption.textContent !== text) caption.textContent = text;
+        }
+    };
+}
+
+function taskRenderer(panel) {
+    const list = panel.querySelector("ul");
+    const template = panel.querySelector("template");
+    const empty = panel.querySelector("[data-tasks-empty]");
+    const scope = panel.dataset.taskList;
+    const rows = new Map();
+    return tasks => {
+        const ids = new Set(tasks.map(task => task.id));
+        for (const [id, row] of rows) {
+            if (ids.has(id)) continue;
+            row.element.remove();
+            rows.delete(id);
+        }
+        let next = list.firstElementChild;
+        for (const task of tasks) {
+            let row = rows.get(task.id);
+            if (!row) {
+                const element = template.content.firstElementChild.cloneNode(true);
+                row = {
+                    element,
+                    link: element.querySelector("a"),
+                    title: element.querySelector("[data-task-title]"),
+                    status: element.querySelector("[data-task-status]"),
+                    updateProgress: progressRenderer(element.querySelector("[data-task-progress]")),
+                    detail: element.querySelector("[data-task-detail]"),
+                    cancel: element.querySelector("[data-task-cancel]"),
+                };
+                rows.set(task.id, row);
+            }
+            if (row.element !== next) list.insertBefore(row.element, next);
+            next = row.element.nextElementSibling;
+            const value = task.progress ?? (task.total > 0 ? Math.min(100, Math.floor((task.done + (task.fraction ?? 0)) / task.total * 100)) : null);
+            const percent = value == null ? "" : `${value}%`;
+            const name = scope === "sidebar" && task.kind === "download" ? `Download · ${task.title}` : task.title;
+            const label = `${name} · ${task.status}`;
+            row.element.dataset.taskKind = task.kind;
+            row.link.setAttribute("href", task.href);
+            row.link.title = percent ? `${label} · ${percent}` : label;
+            if (row.title.textContent !== name) row.title.textContent = name;
+            if (row.status.textContent !== task.status) row.status.textContent = task.status;
+            row.updateProgress(value, 100, `${name} progress`);
+            if (scope !== "sidebar") {
+                const count = task.total > 0 ? `${task.done} of ${task.total}` : "";
+                const detail = [count, task.detail].filter(Boolean).join(" · ");
+                if (row.detail.textContent !== detail) row.detail.textContent = detail;
+                row.detail.hidden = !detail;
+                row.cancel.hidden = task.cancelId == null;
+                if (task.cancelId != null) {
+                    row.cancel.action = `/direct-download/${task.cancelId}/cancel`;
+                    row.cancel.querySelector("button").disabled = task.status === "Cancelling";
+                    row.cancel.querySelector("button").setAttribute("aria-label", `Cancel ${task.title}`);
+                }
+            }
+        }
+        panel.hidden = scope !== "download" && tasks.length === 0;
+        empty.hidden = scope !== "download" || tasks.length > 0;
+    };
+}
+
+function watchTaskActivity() {
+    const renderTasks = taskRenderer(document.querySelector('[data-task-list="sidebar"]'));
+    let timer;
+    let refreshing = false;
+    let revision = 0;
+
+    function schedule(delay) {
+        clearTimeout(timer);
+        timer = setTimeout(refresh, delay);
+    }
+
+    async function refresh() {
+        if (document.hidden || refreshing) return;
+        refreshing = true;
+        const requestedRevision = revision;
+        try {
+            const response = await fetch("/activity", { signal: AbortSignal.timeout(5000) });
+            if (!response.ok) return;
+            const activity = await response.json();
+            if (revision !== requestedRevision) return;
+            latestActivity = activity;
+            const runs = activity.doctor;
+            latestDoctorRuns = runs;
+            const doctor = runs.map(run => ({
+                id: `doctor:${run.id}`,
+                kind: "doctor",
+                title: `Doctor · ${run.name}`,
+                href: `/doctor?scope=${run.watch ?? "all"}`,
+                status: run.stopping ? "Stopping…" : doctorPhases[run.phase],
+                progress: run.phase === "review" ? 100
+                    : run.total > 0 ? Math.min(100, Math.round(run.count / run.total * 100)) : null,
+            }));
+            const downloads = activity.downloads.filter(run => run.cancel_id != null).map(({ task }) => task);
+            renderTasks([...doctor, ...downloads, ...(activity.watcher ? [activity.watcher] : [])]);
+            window.dispatchEvent(new Event("doctor-runs-updated"));
+            window.dispatchEvent(new Event("task-activity-updated"));
+        } catch {
+            // Keep the latest successful snapshot until the next poll.
+        } finally {
+            refreshing = false;
+            const active = latestActivity?.watcher || latestActivity?.downloads.some(run => run.cancel_id != null)
+                || latestDoctorRuns?.some(run => run.phase !== "review");
+            schedule(requestedRevision !== revision ? 0 : active ? 1000 : 3000);
+        }
+    }
+
+    window.addEventListener("doctor-runs-changed", () => {
+        revision++;
+        schedule(0);
+    });
+    window.addEventListener("audio-audit:navigated", () => {
+        revision++;
+        schedule(0);
+    });
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) schedule(0); });
+    window.addEventListener("pageshow", event => { if (event.persisted) schedule(0); });
+    void refresh();
 }
 
 mountPage();
 enableNavigation(mountPage);
+watchTaskActivity();

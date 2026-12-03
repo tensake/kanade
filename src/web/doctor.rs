@@ -1,6 +1,7 @@
+use super::progress::TaskProgress;
 use aikyatchi::{
-    Badge, Button, ButtonType, ButtonVariant, Checkbox, EmptyState, Field, Link, Notice,
-    ProgressBar, Section, Tone,
+    Badge, Button, ButtonType, ButtonVariant, Checkbox, EmptyState, Field, Link, Notice, Section,
+    Tone,
 };
 use axum::{
     Json,
@@ -19,9 +20,9 @@ use super::{
 };
 
 #[component]
-pub(super) fn RunList(#[prop(optional)] show_reviews: bool) -> impl IntoView {
+fn RunList() -> impl IntoView {
     view! {
-        <div class="doctor-runs" data-doctor-runs=if show_reviews { "open" } else { "active" } hidden=!show_reviews>
+        <div class="doctor-runs" data-doctor-runs="">
             <Section title="Doctor runs" flush=true>
                 <div data-doctor-runs-empty="" hidden=true><EmptyState title="No active Doctor runs" /></div>
                 <p class="doctor-muted" data-doctor-runs-message="" role="status" hidden=true></p>
@@ -137,7 +138,7 @@ pub(super) async fn page_view(
             <main class="app-main">
                 <header class="page-heading"><h1>"Doctor"</h1></header>
                 {panel(settings.layout, selected, removed.is_some() && selected == removed, scope)}
-                <RunList show_reviews=true />
+                <RunList />
             </main>
         })
     });
@@ -203,7 +204,7 @@ fn panel(
                 attr:data-doctor-job="" attr:hidden=true attr:aria-labelledby="doctor-phase">
                 <h2 id="doctor-phase" data-doctor-phase="" aria-live="polite"></h2>
                 <div data-doctor-progress="" hidden=true>
-                    <ProgressBar value=0.0 label="Library Doctor progress" />
+                    <TaskProgress />
                     <p class="doctor-muted" data-doctor-progress-caption=""></p>
                 </div>
                 <dl class="doctor-summary" data-doctor-summary="" hidden=true>
@@ -370,7 +371,7 @@ pub(super) async fn analyze(
     };
     match app.doctor.queue_analysis(options, scope.watch, name) {
         Ok(status) => {
-            app.wake.notify_one();
+            app.doctor_wake.notify_one();
             (StatusCode::ACCEPTED, Json(status)).into_response()
         }
         Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),
@@ -388,7 +389,7 @@ pub(super) async fn optimize(
     }
     match app.doctor.queue_optimization(confirmation.id, scope.watch) {
         Ok(status) => {
-            app.wake.notify_one();
+            app.doctor_wake.notify_one();
             (StatusCode::ACCEPTED, Json(status)).into_response()
         }
         Err(error) => (StatusCode::CONFLICT, error.to_string()).into_response(),

@@ -54,6 +54,8 @@ function mountPlayer(panel) {
     let remaining = false;
     let seekOnLoad = 0;
     let request = 0;
+    let reportedTrack;
+    let playbackReport = Promise.resolve();
 
     const mediaActions = {
         play: resume,
@@ -272,6 +274,7 @@ function mountPlayer(panel) {
 
     function choose(track, autoplay = true, from = 0) {
         const changed = current?.url !== track.url;
+        if (changed) reportedTrack = undefined;
         current = track;
         panel.hidden = false;
         title.textContent = track.artist ? `${track.title} · ${track.artist}` : track.title;
@@ -330,6 +333,23 @@ function mountPlayer(panel) {
         };
         return validTrack(track) ? track : null;
     }
+
+    audio.addEventListener("playing", () => {
+        const url = current?.url;
+        if (!url || reportedTrack === url) return;
+        reportedTrack = url;
+        playbackReport = playbackReport.then(async () => {
+            try {
+                const response = await fetch(`${url}/played`, {
+                    method: "POST", keepalive: true, signal: AbortSignal.timeout(5000),
+                });
+                if (!response.ok) throw new Error("Could not record playback");
+                if (response.status === 200) window.dispatchEvent(new Event("audio-audit:watch-played"));
+            } catch {
+                if (reportedTrack === url) reportedTrack = undefined;
+            }
+        });
+    });
 
     document.addEventListener("click", event => {
         if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

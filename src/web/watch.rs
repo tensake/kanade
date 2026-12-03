@@ -1,7 +1,9 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use crate::catalog::{ArtistMetrics, Catalog};
 use crate::store::{AUTOMATIC_DOWNLOADING, AUTOMATIC_QUEUED, WatchTrack};
 use crate::worker::playback::{audio_url, mime};
+use aikyatchi::{Counter, CounterOptions};
 
 use super::*;
 
@@ -88,9 +90,18 @@ pub(super) async fn detail(
         Ok(None) => return message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
         Err(error) => return internal_error(error, theme),
     };
-    let (tracks, watches) = tokio::join!(
+    let source = Source::parse(&watch.url).ok();
+    let artist = matches!(source, Some(Source::Artist(_) | Source::Handle(_)));
+    let (tracks, watches, metrics) = tokio::join!(
         track_statuses(&app.store, id, app.music_root),
         sidebar_watches(&app.store),
+        async {
+            if artist && let Some(source) = &source {
+                cached_metrics(&app.store, source.url()).await
+            } else {
+                None
+            }
+        },
     );
     let tracks = match tracks {
         Ok(tracks) => tracks,
@@ -98,9 +109,8 @@ pub(super) async fn detail(
     };
     Owner::new().with(|| {
         let name = watch_name(&watch);
-        let source = Source::parse(&watch.url).ok();
+        let metrics_url = metrics.is_none().then(|| format!("/watches/{id}/artist-metrics"));
         let kind = source.as_ref().map_or("Album", |source| watch_kind(Some(source)));
-        let artist = kind == "Artist";
         let artwork = watch.artwork.or_else(|| tracks.iter().find_map(|(track, _, _)| track.cover.clone()));
         let empty = tracks.is_empty();
         let can_download = tracks.iter().any(|(_, status, _)| status.downloadable);
@@ -139,14 +149,117 @@ pub(super) async fn detail(
                                     icon=icon(DOWNLOAD)>"Download All"</Button>
                             </form>
                         </div>
+                        {artist.then(|| view! {
+                            <div class="watch-metrics-slot"
+                                data-artist-metrics=metrics_url>
+                                {metrics.map(metrics_view)}
+                            </div>
+                        })}
                     </div>
                 </header>
                 <div class="watch-catalog" data-track-list=format!("/watches/{id}/tracks")>
+                    <sidebar::TaskActivity scope="watcher" />
                     {catalog}
                 </div>
             </main>
         }).into_response()
     })
+}
+
+async fn cached_metrics(store: &Store, url: String) -> Option<ArtistMetrics> {
+    store
+        .artist_metrics(url)
+        .await
+        .inspect_err(|error| eprintln!("Read artist metrics cache: {error:#}"))
+        .ok()
+        .flatten()
+}
+
+fn metrics_view(metrics: ArtistMetrics) -> impl IntoView {
+    let entries = [
+        ("Monthly audience", metrics.monthly_audience),
+        ("Subscribers", metrics.subscribers),
+    ]
+    .into_iter()
+    .filter_map(|(label, value)| value.map(|value| (label, value)))
+    .map(|(label, value)| {
+        view! {
+            <div><dt>{label}</dt><dd>{metric_counter(value)}</dd></div>
+        }
+    })
+    .collect_view();
+    view! { <dl class="watch-metrics">{entries}</dl> }
+}
+
+fn metric_counter(display: String) -> AnyView {
+    let suffix = display
+        .chars()
+        .last()
+        .filter(|ch| matches!(ch.to_ascii_uppercase(), 'K' | 'M' | 'B' | 'T'));
+    let number = suffix
+        .map_or(display.as_str(), |ch| {
+            display.strip_suffix(ch).unwrap_or(&display)
+        })
+        .trim_end();
+    let Some(value) = number
+        .replace(',', "")
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0 && *value < 1e21)
+    else {
+        return display.into_any();
+    };
+    let options = CounterOptions {
+        grouping: Some(','),
+        decimals: number
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len().min(10) as u8),
+        suffix: suffix.map_or_else(String::new, |ch| ch.to_string()),
+        ..Default::default()
+    };
+    view! { <Counter value=value options /> }.into_any()
+}
+
+pub(super) async fn artist_metrics(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    let source = match app.store.watch(id).await {
+        Ok(Some(watch)) => Source::parse(&watch.url).ok(),
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            eprintln!("Read artist metrics watch: {error:#}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let Some(source @ (Source::Artist(_) | Source::Handle(_))) = source else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let url = source.url();
+    let metrics = if let Some(metrics) = cached_metrics(&app.store, url.clone()).await {
+        metrics
+    } else {
+        let metrics = match Catalog::new() {
+            Ok(catalog) => catalog.artist_metrics(source).await,
+            Err(error) => return internal_error(error, theme(&headers)),
+        };
+        if let Err(error) = app.store.cache_artist_metrics(url, metrics.clone()).await {
+            eprintln!("Save artist metrics cache: {error:#}");
+        }
+        metrics
+    };
+    let response = if headers
+        .get(header::ACCEPT)
+        .is_some_and(|accept| accept == "text/html")
+    {
+        Owner::new()
+            .with(|| Html(metrics_view(metrics).to_html()))
+            .into_response()
+    } else {
+        Json(metrics).into_response()
+    };
+    ([(header::CACHE_CONTROL, "private, no-store")], response).into_response()
 }
 
 type TrackRow = (WatchTrack, TrackStatus, Tone);
@@ -295,14 +408,30 @@ fn artist_catalog(id: i64, tracks: &[TrackRow]) -> impl IntoView + use<> {
     let cards = short.iter().enumerate().map(|(index, release)| {
         let first = release.first();
         let artwork = first.cover.clone().or_else(|| first.thumbnail.clone());
+        let track_ids = release.tracks.iter().map(|(track, _, _)| track.id.to_string()).collect::<Vec<_>>().join(" ");
+        let playable = release.tracks.iter().copied().find(|(_, status, _)| status.playback.is_some());
+        let title = playable.map(|(track, _, _)| track.title.clone());
+        let artist = playable.and_then(|(track, _, _)| track.artist.clone());
+        let playback = playable.and_then(|(_, status, _)| status.playback.clone());
+        let mime = playable.and_then(|(_, status, _)| status.mime);
+        let fallback = playback.as_deref().and_then(crate::worker::playback::artwork_url);
+        let local_artwork = artwork.is_none().then_some("");
+        let artwork_fallback = artwork.as_ref().and(fallback.clone());
+        let artwork = artwork.or(fallback);
         view! {
             <li>
-                <a class="release-card" href=format!("#track-{}", first.id)
+                <a class="release-card" href=playback data-release-track-ids=track_ids
+                    data-play-track="" data-title=title.clone() data-artist=artist data-album=first.album.clone()
+                    data-mime=mime aria-label=title.map(|name| format!("Play {name}"))
+                    aria-disabled=playable.is_none().then_some("true")
                     aria-describedby=format!("release-position-{index}")>
                     <span class="track-thumbnail">
                         {artwork.map(|url| view! {
-                            <img src=url alt="" width="192" height="192" loading="lazy" referrerpolicy="no-referrer" />
+                            <img data-song-artwork="" data-artwork-fallback=artwork_fallback
+                                data-local-artwork=local_artwork src=url alt="" width="192" height="192"
+                                loading="lazy" referrerpolicy="no-referrer" />
                         })}
+                        <span class="release-card-play" aria-hidden="true">{icon(player::PLAY).run()}</span>
                     </span>
                     <strong>{first.album.clone()}</strong>
                     <span class="release-type">{release.metadata()}</span>
@@ -344,7 +473,8 @@ fn artist_catalog(id: i64, tracks: &[TrackRow]) -> impl IntoView + use<> {
                                 aria-disabled="true">{icon("m9 6 6 6-6 6").run()}</button>
                         </div>
                     </div>
-                    <ul id="release-shelf" class="release-shelf" role="list" tabindex="0" aria-label="Releases">{cards}</ul>
+                    <ul id="release-shelf" class="release-shelf" role="list" tabindex="0"
+                        aria-label="Releases" data-player-queue="">{cards}</ul>
                     <p class="ak-visually-hidden" role="status" data-release-status=""></p>
                 </div>
                 {short_tracks}

@@ -96,7 +96,7 @@ pub fn artwork_url(audio: &str) -> Option<String> {
         .map(|token| format!("/library/artwork/{token}"))
 }
 
-fn decode_path(token: &str) -> Option<PathBuf> {
+pub(crate) fn decode_path(token: &str) -> Option<PathBuf> {
     if token.len() > 8192 {
         return None;
     }

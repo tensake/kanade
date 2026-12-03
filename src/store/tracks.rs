@@ -187,6 +187,21 @@ impl Store {
         Ok(())
     }
 
+    pub async fn installed_path(&self, key: String) -> Result<Option<PathBuf>> {
+        let path: Option<String> = self
+            .0
+            .call(move |db| {
+                db.query_row(
+                    "SELECT path FROM installed_tracks WHERE track_key=? AND path IS NOT NULL",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .await?;
+        Ok(path.map(PathBuf::from))
+    }
+
     pub async fn relocate(&self, old: &Path, new: &Path) -> Result<()> {
         let (Some(old), Some(new)) = (old.to_str(), new.to_str()) else {
             return Ok(());
@@ -260,18 +275,31 @@ impl Store {
         }).await?)
     }
 
-    pub async fn claim_track(&self) -> Result<Option<(i64, String, String)>> {
+    pub async fn claim_track(&self) -> Result<Option<(i64, i64, String, String)>> {
         Ok(self
             .0
             .call(|db| {
                 db.query_row(
                     "UPDATE watch_tracks SET job=2 WHERE id=(
                 SELECT id FROM watch_tracks WHERE job=1 ORDER BY id LIMIT 1
-            ) RETURNING id,track_key,payload",
+            ) RETURNING id,watch_id,track_key,payload",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()
+            })
+            .await?)
+    }
+
+    pub async fn automatic_download_count(&self, watch: i64) -> Result<usize> {
+        Ok(self
+            .0
+            .call(move |db| {
+                db.query_row(
+                    "SELECT count(*) FROM watch_tracks WHERE watch_id=? AND job=?",
+                    params![watch, AUTOMATIC_QUEUED],
+                    |row| row.get(0),
+                )
             })
             .await?)
     }

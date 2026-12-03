@@ -10,7 +10,7 @@ use leptos::prelude::*;
 use crate::catalog::source::Source;
 
 use super::usage::{self, UsageQuery};
-use super::{App, NavPage, doctor::RunList, internal_error, page, theme, watch_kind, watch_name};
+use super::{App, NavPage, internal_error, page, theme, watch_kind, watch_name};
 
 pub(super) async fn page_view(
     State(app): State<App>,
@@ -97,7 +97,6 @@ pub(super) async fn page_view(
                     {counts}
                 </dl>
                 <p class="doctor-muted" data-library-note="" role="status" hidden=hide_note>{note}</p>
-                <RunList />
                 <Section title="Your watches" class="library-watches" flush=true>
                     {entries}
                     <div class="library-watch-actions">

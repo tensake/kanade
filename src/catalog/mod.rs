@@ -16,10 +16,12 @@ use ytmusicapi::{
 };
 
 mod lyrics;
+mod metrics;
 mod sidecars;
 pub(crate) mod source;
 
 pub(crate) use lyrics::Lyrics;
+pub(crate) use metrics::ArtistMetrics;
 
 use source::Source;
 
@@ -44,7 +46,7 @@ pub struct Track {
     pub duration: Option<u64>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Album {
     #[serde(default)]
     pub release: ReleaseMetadata,
@@ -507,6 +509,13 @@ impl Catalog {
     }
 
     pub async fn track_credits(&self, video: &str) -> Result<Vec<Credit>> {
+        Ok(self
+            .song_row(video)
+            .await?
+            .map_or_else(Vec::new, |row| credits(&row["artists"])))
+    }
+
+    async fn song_row(&self, video: &str) -> Result<Option<Value>> {
         let result = self
             .api
             .get_watch_playlist(Some(video), None, 1, false, false)
@@ -517,7 +526,85 @@ impl Catalog {
             .map_or(&[][..], rows)
             .iter()
             .find(|row| row["videoId"].as_str() == Some(video))
-            .map_or_else(Vec::new, |row| credits(&row["artists"])))
+            .cloned())
+    }
+
+    pub async fn song(&self, video: &str) -> Result<(Album, Track, u32)> {
+        let row = match self.song_row(video).await {
+            Ok(Some(row))
+                if !text(&row["title"]).trim().is_empty()
+                    && !credits(&row["artists"]).is_empty() =>
+            {
+                row
+            }
+            _ => {
+                let player = self
+                    .api
+                    .get_song(video, None)
+                    .await
+                    .context("Look up exact YouTube video")?;
+                let details = &player["videoDetails"];
+                anyhow::ensure!(
+                    details["videoId"].as_str() == Some(video),
+                    "YouTube could not identify this song"
+                );
+                let status = text(&player["playabilityStatus"]["status"]);
+                json!({
+                    "title": details["title"],
+                    "artists": [{"name": details["author"], "id": details["channelId"]}],
+                    "thumbnail": details["thumbnail"]["thumbnails"],
+                    "duration_seconds": text(&details["lengthSeconds"]).parse::<u64>().ok(),
+                    "isAvailable": matches!(status, "OK" | "LOGIN_REQUIRED"),
+                })
+            }
+        };
+        let title = text(&row["title"]).trim();
+        let artists = credits(&row["artists"]);
+        anyhow::ensure!(
+            !title.is_empty() && !artists.is_empty(),
+            "The song is missing a title or artist"
+        );
+        let album_id = text(&row["album"]["id"]);
+        if source::album(album_id)
+            && let Ok(album) = self.album(album_id, None).await
+            && let Some((index, track)) = album
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, track)| track.video == video)
+        {
+            let mut track = track.clone();
+            if track.artists.is_empty() {
+                track.artists = artists;
+            }
+            return Ok((album, track, index as u32 + 1));
+        }
+        let release = text(&row["album"]["name"]).trim();
+        let album = Album {
+            title: if release.is_empty() { title } else { release }.into(),
+            release: ReleaseMetadata {
+                id: album_id.into(),
+                ..Default::default()
+            },
+            artists: artists.clone(),
+            tracks: vec![],
+            cover: sidecars::album_cover_url(&row["thumbnail"]),
+            thumbnail: sidecars::album_thumbnail_url(&row["thumbnail"]),
+        };
+        let track = Track {
+            video: video.into(),
+            title: title.into(),
+            artists,
+            available: row["isAvailable"].as_bool() != Some(false),
+            duration: row["duration_seconds"].as_u64().or_else(|| {
+                text(&row["length"])
+                    .split(':')
+                    .try_fold(0u64, |total, part| {
+                        total.checked_mul(60)?.checked_add(part.parse().ok()?)
+                    })
+            }),
+        };
+        Ok((album, track, 1))
     }
 }
 

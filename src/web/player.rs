@@ -15,13 +15,13 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use crate::worker::{
-    playback::{AudioFile, artwork_url},
+    playback::{AudioFile, artwork_url, decode_path},
     usage::LibrarySong,
 };
 
-use super::{App, CLOSE, NavPage, icon, internal_error, page, sidebar_watches, theme};
+use super::{App, CLOSE, NavPage, icon, internal_error, page, same_site, sidebar_watches, theme};
 
-const PLAY: &str = "m8 5 12 7-12 7z";
+pub(super) const PLAY: &str = "m8 5 12 7-12 7z";
 pub(super) const SONGS_PER_PAGE: usize = 60;
 
 #[component]
@@ -218,6 +218,31 @@ pub(super) async fn artwork(State(app): State<App>, Path(token): Path<String>) -
         Err(error) => {
             eprintln!("Read track artwork: {error:#}");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+pub(super) async fn played(
+    State(app): State<App>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if !same_site(&headers) {
+        return StatusCode::FORBIDDEN;
+    }
+    let Some(relative) = decode_path(&token) else {
+        return StatusCode::NOT_FOUND;
+    };
+    match app
+        .store
+        .record_watch_playback(&app.music_root.join(relative))
+        .await
+    {
+        Ok(true) => StatusCode::OK,
+        Ok(false) => StatusCode::NO_CONTENT,
+        Err(error) => {
+            eprintln!("Record watch playback: {error:#}");
+            StatusCode::INTERNAL_SERVER_ERROR
         }
     }
 }

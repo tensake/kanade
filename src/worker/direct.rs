@@ -1,0 +1,522 @@
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use tokio::sync::{Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    catalog::{
+        Catalog, credited,
+        source::{download_source, song_link, video},
+    },
+    settings::DownloadSettings,
+    store::{DownloadTrack, Store},
+};
+
+use super::{
+    DownloadControl, Library, LibraryIndex, activity::TaskStatus, download_track, normalize,
+};
+
+const PREVIEW_TTL: Duration = Duration::from_secs(20 * 60);
+const MAX_PREVIEWS: usize = 24;
+const MAX_PENDING: usize = 16;
+
+#[derive(Clone)]
+pub(crate) struct DirectDownloads(Arc<Shared>);
+
+struct Shared {
+    jobs: Mutex<Jobs>,
+    wake: Notify,
+    lookups: Semaphore,
+}
+
+struct Jobs {
+    next: u64,
+    previews: BTreeMap<u64, (Instant, Arc<Preview>)>,
+    queue: VecDeque<u64>,
+    runs: BTreeMap<u64, Run>,
+}
+
+impl Default for DirectDownloads {
+    fn default() -> Self {
+        Self(Arc::new(Shared {
+            jobs: Mutex::new(Jobs {
+                next: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros() as u64,
+                previews: BTreeMap::new(),
+                queue: VecDeque::new(),
+                runs: BTreeMap::new(),
+            }),
+            wake: Notify::new(),
+            lookups: Semaphore::new(2),
+        }))
+    }
+}
+
+pub(crate) struct Preview {
+    pub title: String,
+    pub settings: DownloadSettings,
+    pub tracks: Vec<PlannedTrack>,
+    pub warnings: Vec<String>,
+}
+
+pub(crate) struct PlannedTrack {
+    key: String,
+    pub item: DownloadTrack,
+    pub existing: bool,
+}
+
+struct Run {
+    state: TaskStatus,
+    preview: Option<Arc<Preview>>,
+    cancel: CancellationToken,
+    active: bool,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct DownloadActivity {
+    pub task: TaskStatus,
+    pub cancel_id: Option<u64>,
+}
+
+impl DirectDownloads {
+    pub async fn preview(&self, input: &str, library: &Library) -> Result<(u64, Arc<Preview>)> {
+        let _permit = self
+            .0
+            .lookups
+            .try_acquire()
+            .context("Two lookups are already in progress. Try again shortly.")?;
+        let preview = Arc::new(
+            tokio::time::timeout(Duration::from_secs(180), plan(input, library))
+                .await
+                .context("YouTube Music took too long to respond. Try again.")??,
+        );
+        let mut jobs = self.0.jobs.lock().expect("direct downloads");
+        jobs.previews
+            .retain(|_, (created, _)| created.elapsed() < PREVIEW_TTL);
+        while jobs.previews.len() >= MAX_PREVIEWS {
+            jobs.previews.pop_first();
+        }
+        jobs.next += 1;
+        let id = jobs.next;
+        jobs.previews.insert(id, (Instant::now(), preview.clone()));
+        Ok((id, preview))
+    }
+
+    pub fn confirm(&self, id: u64) -> Result<()> {
+        let mut jobs = self.0.jobs.lock().expect("direct downloads");
+        if jobs.runs.contains_key(&id) {
+            return Ok(());
+        }
+        ensure!(
+            jobs.queue.len() < MAX_PENDING,
+            "The download queue is full. Try again when a job finishes."
+        );
+        let (created, preview) = jobs
+            .previews
+            .remove(&id)
+            .context("The preview expired. Look up the link again.")?;
+        ensure!(
+            created.elapsed() < PREVIEW_TTL,
+            "The preview expired. Look up the link again."
+        );
+        jobs.runs.insert(
+            id,
+            Run {
+                state: TaskStatus {
+                    id: format!("download:{id}"),
+                    kind: "download",
+                    title: preview.title.clone(),
+                    href: "/direct-download#download-activity".into(),
+                    status: "Queued",
+                    done: 0,
+                    total: preview.tracks.len(),
+                    fraction: None,
+                    detail: None,
+                },
+                preview: Some(preview),
+                cancel: CancellationToken::new(),
+                active: true,
+            },
+        );
+        jobs.queue.push_back(id);
+        self.0.wake.notify_one();
+        Ok(())
+    }
+
+    pub fn cancel(&self, id: u64) -> bool {
+        let mut jobs = self.0.jobs.lock().expect("direct downloads");
+        let Some(run) = jobs.runs.get_mut(&id).filter(|run| run.active) else {
+            return false;
+        };
+        run.cancel.cancel();
+        if run.state.status == "Queued" {
+            run.active = false;
+            run.state.status = "Cancelled";
+            run.preview = None;
+            jobs.queue.retain(|queued| *queued != id);
+            jobs.prune();
+        } else {
+            run.state.status = "Cancelling";
+        }
+        true
+    }
+
+    pub fn activity(&self) -> Vec<DownloadActivity> {
+        let jobs = self.0.jobs.lock().expect("direct downloads");
+        jobs.runs
+            .iter()
+            .rev()
+            .map(|(&id, run)| DownloadActivity {
+                task: run.state.clone(),
+                cancel_id: run.active.then_some(id),
+            })
+            .collect()
+    }
+
+    pub async fn run(self, store: Store, library: Library, mut catalog: Catalog) {
+        loop {
+            let next = {
+                let mut jobs = self.0.jobs.lock().expect("direct downloads");
+                jobs.queue.pop_front().map(|id| {
+                    let run = jobs.runs.get_mut(&id).expect("queued download");
+                    run.state.status = "Preparing library";
+                    (
+                        id,
+                        run.preview.take().expect("prepared download"),
+                        run.cancel.clone(),
+                    )
+                })
+            };
+            let Some((id, preview, cancel)) = next else {
+                self.0.wake.notified().await;
+                continue;
+            };
+            let mut library = library.clone();
+            library.configure(preview.settings.clone());
+            let result = self
+                .install(id, &preview, &store, &library, &mut catalog, &cancel)
+                .await;
+            let mut jobs = self.0.jobs.lock().expect("direct downloads");
+            let run = jobs.runs.get_mut(&id).expect("active download");
+            run.active = false;
+            match result {
+                Ok((status, detail)) => {
+                    run.state.status = if cancel.is_cancelled() {
+                        "Cancelled"
+                    } else {
+                        status
+                    };
+                    run.state.detail = Some(detail);
+                }
+                Err(error) => {
+                    run.state.status = if cancel.is_cancelled() {
+                        "Cancelled"
+                    } else {
+                        "Failed"
+                    };
+                    run.state.detail =
+                        (!cancel.is_cancelled()).then(|| super::download_error(&error));
+                }
+            }
+            jobs.prune();
+        }
+    }
+
+    async fn install(
+        &self,
+        id: u64,
+        preview: &Preview,
+        store: &Store,
+        library: &Library,
+        catalog: &mut Catalog,
+        cancel: &CancellationToken,
+    ) -> Result<(&'static str, String)> {
+        let mut index = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => anyhow::bail!("Cancelled"),
+            result = LibraryIndex::default().refresh(library.root.clone()) => result?,
+        };
+        let (mut installed, mut existing, mut failed) = (0, 0, 0);
+        let mut first_error = None;
+        for (done, entry) in preview.tracks.iter().enumerate() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            {
+                let mut jobs = self.0.jobs.lock().expect("direct downloads");
+                let run = jobs.runs.get_mut(&id).expect("active download");
+                if cancel.is_cancelled() {
+                    break;
+                }
+                run.state.status = "Downloading";
+                run.state.detail = Some(entry.item.track.title.clone());
+                run.state.fraction = None;
+            }
+            match download_track(
+                store,
+                catalog,
+                library,
+                &mut index,
+                &entry.key,
+                &entry.item,
+                DownloadControl {
+                    cancel,
+                    progress: &|fraction| {
+                        if let Some(run) = self
+                            .0
+                            .jobs
+                            .lock()
+                            .expect("direct downloads")
+                            .runs
+                            .get_mut(&id)
+                        {
+                            run.state.fraction = Some(fraction);
+                        }
+                    },
+                },
+            )
+            .await
+            {
+                Ok(true) => installed += 1,
+                Ok(false) => existing += 1,
+                Err(_) if cancel.is_cancelled() => break,
+                Err(error) => {
+                    failed += 1;
+                    first_error.get_or_insert_with(|| super::download_error(&error));
+                }
+            }
+            let mut jobs = self.0.jobs.lock().expect("direct downloads");
+            let state = &mut jobs.runs.get_mut(&id).expect("active download").state;
+            state.done = done + 1;
+            state.fraction = None;
+        }
+        let mut detail =
+            format!("{installed} installed · {existing} already in library · {failed} failed");
+        if let Some(error) = first_error {
+            detail.push_str(&format!(" · {error}"));
+        }
+        Ok((
+            if failed == 0 {
+                "Complete"
+            } else if installed + existing == 0 {
+                "Failed"
+            } else {
+                "Completed with errors"
+            },
+            detail,
+        ))
+    }
+}
+
+impl Jobs {
+    fn prune(&mut self) {
+        let old: Vec<_> = self
+            .runs
+            .iter()
+            .rev()
+            .filter(|(_, run)| !run.active)
+            .skip(12)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in old {
+            self.runs.remove(&id);
+        }
+    }
+}
+
+async fn plan(input: &str, library: &Library) -> Result<Preview> {
+    let catalog = Catalog::new()?;
+    let mut found = Vec::new();
+    let mut warnings = Vec::new();
+    let mut unavailable = 0;
+    let title = if let Some(video) = song_link(input) {
+        let (album, track, number) = catalog.song(&video).await?;
+        let title = track.title.clone();
+        let artists = if track.artists.is_empty() {
+            album.artists.clone()
+        } else {
+            track.artists.clone()
+        };
+        found.push(DownloadTrack {
+            album,
+            track,
+            artists,
+            number,
+            top_rank: None,
+        });
+        title
+    } else {
+        let source = download_source(input).map_err(|_| {
+            anyhow::anyhow!(
+                "Use a YouTube Music artist or official album link, or a YouTube song link."
+            )
+        })?;
+        let fallback = source.url();
+        let selected = catalog.select(source).await?;
+        let mut title = selected.name.unwrap_or(fallback);
+        for (id, release) in selected.releases {
+            let mut album = match catalog.album(&id, selected.playlist.as_deref()).await {
+                Ok(album) => album,
+                Err(error) if selected.owner.is_some() => {
+                    if warnings.len() < 5 {
+                        warnings.push(format!(
+                            "Could not read release {id}: {}",
+                            super::download_error(&error)
+                        ));
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            release.fill_release_type(&mut album);
+            if selected.owner.is_none() {
+                title = album.title.clone();
+            }
+            let full = release.full
+                && selected
+                    .owner
+                    .as_deref()
+                    .is_none_or(|owner| credited(&album.artists, owner));
+            let tracks = std::mem::take(&mut album.tracks);
+            for (position, track) in tracks.into_iter().enumerate() {
+                if (!full && release.profile_song(&track, &album).is_none())
+                    || !video(&track.video)
+                    || track.title.trim().is_empty()
+                    || album.artists.is_empty()
+                {
+                    continue;
+                }
+                if !track.available {
+                    unavailable += 1;
+                    continue;
+                }
+                let mut artists = track.artists.clone();
+                if artists.is_empty()
+                    && (selected.owner.is_some()
+                        || album.artists[0]
+                            .name
+                            .eq_ignore_ascii_case("Various Artists"))
+                {
+                    match catalog.track_credits(&track.video).await {
+                        Ok(credits) => artists = credits,
+                        Err(error) if selected.owner.is_some() => {
+                            if warnings.len() < 5 {
+                                warnings.push(format!(
+                                    "Could not verify {}: {}",
+                                    track.title,
+                                    super::download_error(&error)
+                                ));
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if selected
+                    .owner
+                    .as_deref()
+                    .is_some_and(|owner| !credited(&artists, owner))
+                {
+                    continue;
+                }
+                if artists.is_empty() {
+                    artists.clone_from(&album.artists);
+                }
+                found.push(DownloadTrack {
+                    album: album.clone(),
+                    track,
+                    artists,
+                    number: position as u32 + 1,
+                    top_rank: None,
+                });
+            }
+        }
+        title
+    };
+
+    let index = LibraryIndex::default()
+        .refresh(library.root.clone())
+        .await?;
+    let mut keys = HashSet::new();
+    let mut tracks = Vec::new();
+    for mut item in found {
+        if !item.track.available {
+            unavailable += 1;
+            continue;
+        }
+        item.album.tracks.clear();
+        let Some(artist) = item.album.artists.first() else {
+            continue;
+        };
+        let key = serde_json::to_string(&(
+            normalize(&artist.name),
+            normalize(&item.album.title),
+            normalize(&item.track.title),
+        ))?;
+        if !keys.insert(key.clone()) {
+            continue;
+        }
+        let dest = library.destination(&item.album, &item.track, &item.artists, item.number)?;
+        let existing = index.exists(&dest, &item.album, &item.track, &item.artists);
+        tracks.push(PlannedTrack {
+            key,
+            item,
+            existing,
+        });
+    }
+    if unavailable > 0 {
+        warnings.push(format!("{unavailable} unavailable tracks were skipped."));
+    }
+    ensure!(
+        !tracks.is_empty(),
+        "YouTube Music returned no available tracks for this link."
+    );
+    Ok(Preview {
+        title,
+        settings: library.settings.clone(),
+        tracks,
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_creates_one_job_and_cancellation_removes_it_from_the_queue() -> Result<()> {
+        let direct = DirectDownloads::default();
+        assert!(direct.confirm(1).is_err());
+        let preview = Arc::new(Preview {
+            title: "Preview".into(),
+            settings: DownloadSettings::new("opus", "{artist}/{album}/{song}".into())?,
+            tracks: vec![],
+            warnings: vec![],
+        });
+        {
+            let mut jobs = direct.0.jobs.lock().unwrap();
+            jobs.previews.insert(2, (Instant::now(), preview.clone()));
+            jobs.previews
+                .insert(3, (Instant::now() - PREVIEW_TTL, preview));
+        }
+        assert!(direct.confirm(3).is_err());
+        assert!(direct.activity().is_empty());
+        direct.confirm(2)?;
+        direct.confirm(2)?;
+        assert_eq!(direct.activity().len(), 1);
+        assert_eq!(direct.activity()[0].cancel_id, Some(2));
+        assert!(direct.cancel(2));
+        assert!(!direct.cancel(2));
+        assert!(direct.0.jobs.lock().unwrap().queue.is_empty());
+        assert_eq!(direct.activity()[0].task.status, "Cancelled");
+        assert_eq!(direct.activity()[0].cancel_id, None);
+        Ok(())
+    }
+}

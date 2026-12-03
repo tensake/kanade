@@ -1,3 +1,5 @@
+pub(crate) mod activity;
+pub(crate) mod direct;
 pub(crate) mod doctor;
 mod library;
 mod metadata;
@@ -10,9 +12,11 @@ use library::{LibraryIndex, normalize};
 
 use std::{collections::HashSet, time::Duration};
 
+use activity::{WatchActivity, WatchTask};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::{
@@ -101,6 +105,7 @@ async fn scan(
     store: &Store,
     watch: &Watch,
     mode: &mut ScanMode,
+    activity: &WatchTask,
 ) -> Result<Report> {
     let source = Source::parse(&watch.url).map_err(anyhow::Error::msg)?;
     let selected = catalog.select(source).await?;
@@ -112,7 +117,9 @@ async fn scan(
         ..Report::default()
     };
 
-    for (release_id, selection) in selected.releases {
+    let releases = selected.releases.len();
+    for (done, (release_id, selection)) in selected.releases.into_iter().enumerate() {
+        activity.update("Scanning releases", done, releases, None);
         let mut album = match catalog
             .album(&release_id, selected.playlist.as_deref())
             .await
@@ -269,9 +276,14 @@ async fn scan(
     if !report.metadata_failed {
         store.catalog_complete(watch, seen).await?;
     }
+    let total = store.automatic_download_count(watch.id).await?;
+    let mut done = 0;
     while let Some((id, key, payload, title)) = store.claim_automatic_track(watch).await? {
-        let result = download_track(store, catalog, library, index, &key, &payload).await;
+        activity.update("Downloading", done, total, Some(title.clone()));
+        let result =
+            download_payload(store, catalog, library, index, &key, &payload, activity).await;
         finish_download(store, id, result.as_ref().err().map(download_error)).await;
+        done += 1;
         match result {
             Ok(true) => report.downloaded += 1,
             Ok(false) => report.skipped += 1,
@@ -287,6 +299,7 @@ async fn scan_watch(
     catalog: &mut Catalog,
     library: &mut Library,
     index: &mut LibraryIndex,
+    activity: &WatchTask,
 ) -> Result<ScanResult> {
     let mut mode = if watch.count_only {
         ScanMode::Count
@@ -298,7 +311,7 @@ async fn scan_watch(
         ScanMode::Capture(Baseline::default())
     };
     library.configure(store.download_settings().await?);
-    let report = scan(catalog, library, index, store, watch, &mut mode).await?;
+    let report = scan(catalog, library, index, store, watch, &mut mode, activity).await?;
     let success = report.failed == 0;
     let mut status = if !watch.enabled {
         "Paused".to_owned()
@@ -335,11 +348,56 @@ async fn download_requested(
     index: &mut LibraryIndex,
     key: &str,
     payload: &str,
+    activity: &WatchTask,
 ) -> Result<()> {
     library.configure(store.download_settings().await?);
     *index = std::mem::take(index).refresh(library.root.clone()).await?;
-    download_track(store, catalog, library, index, key, payload).await?;
+    let item: DownloadTrack = serde_json::from_str(payload)?;
+    activity.update("Downloading", 0, 1, Some(item.track.title.clone()));
+    download_watch_item(store, catalog, library, index, key, &item, activity).await?;
     Ok(())
+}
+
+async fn download_payload(
+    store: &Store,
+    catalog: &mut Catalog,
+    library: &Library,
+    index: &mut LibraryIndex,
+    key: &str,
+    payload: &str,
+    activity: &WatchTask,
+) -> Result<bool> {
+    let item = serde_json::from_str(payload)?;
+    download_watch_item(store, catalog, library, index, key, &item, activity).await
+}
+
+async fn download_watch_item(
+    store: &Store,
+    catalog: &mut Catalog,
+    library: &Library,
+    index: &mut LibraryIndex,
+    key: &str,
+    item: &DownloadTrack,
+    activity: &WatchTask,
+) -> Result<bool> {
+    download_track(
+        store,
+        catalog,
+        library,
+        index,
+        key,
+        item,
+        DownloadControl {
+            cancel: &CancellationToken::new(),
+            progress: &|fraction| activity.fraction(fraction),
+        },
+    )
+    .await
+}
+
+struct DownloadControl<'a> {
+    cancel: &'a CancellationToken,
+    progress: &'a (dyn Fn(f64) + Sync),
 }
 
 async fn download_track(
@@ -348,7 +406,8 @@ async fn download_track(
     library: &Library,
     index: &mut LibraryIndex,
     key: &str,
-    payload: &str,
+    item: &DownloadTrack,
+    control: DownloadControl<'_>,
 ) -> Result<bool> {
     let DownloadTrack {
         album,
@@ -356,39 +415,62 @@ async fn download_track(
         artists,
         number,
         ..
-    } = serde_json::from_str(payload)?;
+    } = item;
+    let cancel = control.cancel;
     anyhow::ensure!(
         track.available && video(&track.video),
         "Track is unavailable"
     );
-    let dest = library.destination(&album, &track, &artists, number)?;
-    if index.exists(&dest, &album, &track, &artists) {
-        store
-            .remember_install(key, index.existing_file(&dest, &album, &track, &artists))
-            .await?;
-        if let Some(audio) = index.sidecar_file(&dest, &album, &track, &artists) {
-            library
-                .save_sidecars(
-                    catalog,
-                    audio,
-                    &album,
-                    &track,
-                    &artists,
-                    audio.parent() == dest.parent(),
-                )
-                .await;
+    let dest = library.destination(album, track, artists, *number)?;
+    let install_guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("Cancelled"),
+        guard = library.installs.lock() => guard,
+    };
+    let file_exists = |path: &std::path::Path| {
+        path.starts_with(&library.root)
+            && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+    };
+    let recorded = store
+        .installed_path(key.to_owned())
+        .await?
+        .filter(|path| file_exists(path));
+    let existing = recorded.as_deref().or_else(|| {
+        index
+            .existing_file(&dest, album, track, artists)
+            .filter(|path| file_exists(path))
+    });
+    if let Some(existing) = existing {
+        if recorded.is_none() {
+            store.remember_install(key, Some(existing)).await?;
+        }
+        drop(install_guard);
+        if let Some(audio) = index
+            .sidecar_file(&dest, album, track, artists)
+            .filter(|audio| *audio == existing)
+        {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {},
+                _ = library.save_sidecars(catalog, audio, album, track, artists, audio.parent() == dest.parent()) => {},
+            }
         }
         return Ok(false);
     }
-    let installed = library
-        .install(&dest, &album, &track, &artists, number)
-        .await?;
+    let installed = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("Cancelled"),
+        installed = library.install(&dest, album, track, artists, *number, control.progress) => installed?,
+    };
     store.remember_install(key, Some(&dest)).await?;
-    index.add(&dest, &album, &track, &artists);
+    drop(install_guard);
+    index.add(&dest, album, track, artists);
     if installed {
-        library
-            .save_sidecars(catalog, &dest, &album, &track, &artists, true)
-            .await;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {},
+            _ = library.save_sidecars(catalog, &dest, album, track, artists, true) => {},
+        }
     }
     Ok(installed)
 }
@@ -409,15 +491,19 @@ pub async fn run(
     wake: std::sync::Arc<Notify>,
     mut catalog: Catalog,
     mut library: Library,
-    doctor: doctor::Doctor,
+    activity: WatchActivity,
 ) {
     let mut index = LibraryIndex::default();
     loop {
-        if doctor.run_next(&library, &mut catalog, &store).await {
-            continue;
-        }
         match store.claim_track().await {
-            Ok(Some((id, key, payload))) => {
+            Ok(Some((id, watch, key, payload))) => {
+                let name = store
+                    .watch(watch)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| "Watch".into(), |watch| watch.display_name());
+                let task = activity.start(watch, name, "Preparing library");
                 let error = download_requested(
                     &store,
                     &mut catalog,
@@ -425,6 +511,7 @@ pub async fn run(
                     &mut index,
                     &key,
                     &payload,
+                    &task,
                 )
                 .await
                 .err()
@@ -442,19 +529,27 @@ pub async fn run(
         }
         match store.claim().await {
             Ok(Some(watch)) => {
-                let result = scan_watch(&store, &watch, &mut catalog, &mut library, &mut index)
-                    .await
-                    .unwrap_or_else(|error| ScanResult {
-                        status: format!("Scan failed: {error:#}")
-                            .chars()
-                            .take(500)
-                            .collect(),
-                        success: false,
-                        source_name: None,
-                        artwork: None,
-                        baseline: None,
-                        counts: None,
-                    });
+                let task = activity.start(watch.id, watch.display_name(), "Looking up catalog");
+                let result = scan_watch(
+                    &store,
+                    &watch,
+                    &mut catalog,
+                    &mut library,
+                    &mut index,
+                    &task,
+                )
+                .await
+                .unwrap_or_else(|error| ScanResult {
+                    status: format!("Scan failed: {error:#}")
+                        .chars()
+                        .take(500)
+                        .collect(),
+                    success: false,
+                    source_name: None,
+                    artwork: None,
+                    baseline: None,
+                    counts: None,
+                });
                 if !result.success {
                     eprintln!("watch {}: {}", watch.id, result.status);
                 }
@@ -478,6 +573,20 @@ pub async fn run(
                 eprintln!("Claim scheduled watch: {error:#}");
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
+        }
+    }
+}
+
+pub async fn run_doctor(
+    store: Store,
+    wake: std::sync::Arc<Notify>,
+    mut catalog: Catalog,
+    library: Library,
+    doctor: doctor::Doctor,
+) {
+    loop {
+        if !doctor.run_next(&library, &mut catalog, &store).await {
+            wake.notified().await;
         }
     }
 }

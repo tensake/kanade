@@ -3,6 +3,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    process::Stdio,
     time::{Duration, SystemTime},
 };
 
@@ -13,7 +14,11 @@ use lofty::{
     probe::Probe,
     tag::{Accessor, ItemKey, Tag, TagExt, TagType},
 };
-use tokio::{process::Command, time::timeout};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    process::Command,
+    time::timeout,
+};
 use walkdir::WalkDir;
 
 use crate::{
@@ -237,10 +242,12 @@ impl LibraryIndex {
     }
 }
 
+#[derive(Clone)]
 pub struct Library {
     pub root: PathBuf,
     pub(super) settings: DownloadSettings,
     youtube_cookies: Option<YouTubeCookies>,
+    pub(super) installs: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 fn folder_artist<'a>(album: &'a Album, artists: &'a [Credit]) -> Option<&'a str> {
@@ -263,6 +270,7 @@ impl Library {
             root,
             settings,
             youtube_cookies: None,
+            installs: Default::default(),
         })
     }
 
@@ -302,6 +310,7 @@ impl Library {
         url: &str,
         directory: &Path,
         cookies: Option<&Path>,
+        progress: &(dyn Fn(f64) + Sync),
     ) -> Result<std::process::Output> {
         let mut command = Command::new("yt-dlp");
         if let Some(cookies) = cookies {
@@ -313,7 +322,14 @@ impl Library {
                 "--js-runtimes",
                 "node",
                 "--no-playlist",
-                "--no-progress",
+                "--progress",
+                "--newline",
+                "--color",
+                "never",
+                "--progress-delta",
+                "0.25",
+                "--progress-template",
+                "download:audio-audit:%(progress._percent_str)s",
                 "--quiet",
                 "--socket-timeout",
                 "30",
@@ -327,28 +343,58 @@ impl Library {
             .arg(directory.join("track.%(ext)s"))
             .arg("--")
             .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        timeout(Duration::from_secs(900), command.output())
-            .await
-            .context("YouTube download timed out")?
-            .context("Run yt-dlp")
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().context("Run yt-dlp")?;
+        #[cfg(unix)]
+        let mut group = DownloadProcessGroup(
+            child
+                .id()
+                .and_then(|id| rustix::process::Pid::from_raw(id as i32)),
+        );
+        let stdout = child.stdout.take().expect("piped yt-dlp stdout");
+        let stderr = child.stderr.take().expect("piped yt-dlp stderr");
+        let (status, _, stderr) = timeout(Duration::from_secs(900), async {
+            tokio::try_join!(
+                child.wait(),
+                read_download_output(stdout, progress, false),
+                read_download_output(stderr, progress, true)
+            )
+        })
+        .await
+        .context("YouTube download timed out")?
+        .context("Read yt-dlp result")?;
+        #[cfg(unix)]
+        {
+            group.0 = None;
+        }
+        Ok(std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr: stderr.into_bytes(),
+        })
     }
 
-    async fn install_url(
+    pub async fn install(
         &self,
-        url: &str,
         dest: &Path,
         album: &Album,
         track: &Track,
         artists: &[Credit],
         number: u32,
+        progress: &(dyn Fn(f64) + Sync),
     ) -> Result<bool> {
+        let url = format!("https://www.youtube.com/watch?v={}", track.video);
         let parent = dest.parent().context("Missing music destination")?;
         music_directory(&self.root, parent)?;
         let temp = tempfile::Builder::new()
             .prefix(".audio-audit-")
             .tempdir_in(parent)?;
-        let output = self.fetch_audio(url, temp.path(), None).await?;
+        let output = self.fetch_audio(&url, temp.path(), None, progress).await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail = stderr
@@ -371,7 +417,7 @@ impl Library {
                 );
             };
             let authenticated = self
-                .fetch_audio(url, temp.path(), Some(cookies.path()))
+                .fetch_audio(&url, temp.path(), Some(cookies.path()), progress)
                 .await?;
             if !authenticated.status.success() {
                 bail!(
@@ -412,18 +458,44 @@ impl Library {
             Err(error) => Err(error).context("Publish the tagged music file"),
         }
     }
+}
 
-    pub async fn install(
-        &self,
-        dest: &Path,
-        album: &Album,
-        track: &Track,
-        artists: &[Credit],
-        number: u32,
-    ) -> Result<bool> {
-        let url = format!("https://www.youtube.com/watch?v={}", track.video);
-        self.install_url(&url, dest, album, track, artists, number)
-            .await
+async fn read_download_output(
+    stream: impl AsyncRead + Unpin,
+    progress: &(dyn Fn(f64) + Sync),
+    keep_errors: bool,
+) -> std::io::Result<String> {
+    let mut stream = BufReader::new(stream);
+    let mut buffer = Vec::new();
+    let mut errors = String::new();
+    while stream.read_until(b'\n', &mut buffer).await? != 0 {
+        let line = String::from_utf8_lossy(&buffer);
+        if let Some(percent) = line
+            .trim()
+            .strip_prefix("audio-audit:")
+            .and_then(|line| line.strip_suffix('%'))
+            && let Ok(value) = percent.trim().parse::<f64>()
+            && value.is_finite()
+        {
+            // Leave headroom while yt-dlp extracts audio and Librarian saves metadata.
+            progress((value / 100.0).clamp(0.0, 0.97));
+        } else if keep_errors && line.starts_with("ERROR:") && errors.is_empty() {
+            errors.extend(line.chars().take(4096));
+        }
+        buffer.clear();
+    }
+    Ok(errors)
+}
+
+#[cfg(unix)]
+struct DownloadProcessGroup(Option<rustix::process::Pid>);
+
+#[cfg(unix)]
+impl Drop for DownloadProcessGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
     }
 }
 

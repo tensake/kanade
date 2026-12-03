@@ -1,7 +1,9 @@
 mod cookies;
+mod direct;
 mod doctor;
 mod library;
 mod player;
+mod progress;
 mod search;
 mod sidebar;
 mod usage;
@@ -39,6 +41,10 @@ pub struct App {
     pub wake: Arc<Notify>,
     pub music_root: PathBuf,
     pub doctor: crate::worker::doctor::Doctor,
+    pub doctor_wake: Arc<Notify>,
+    pub direct: crate::worker::direct::DirectDownloads,
+    pub watch_activity: crate::worker::activity::WatchActivity,
+    pub library: crate::worker::Library,
     pub cookies: YouTubeCookies,
     pub usage: crate::worker::usage::LibraryUsage,
     pub playback: crate::worker::playback::Playback,
@@ -129,8 +135,14 @@ pub fn router(state: App) -> Router {
         .route("/library/songs", get(player::songs))
         .route("/search", get(search::results))
         .route("/library/audio/{token}", get(player::audio))
+        .route("/library/audio/{token}/played", post(player::played))
         .route("/library/artwork/{token}", get(player::artwork))
         .route("/doctor", get(doctor::page_view))
+        .route("/direct-download", get(direct::page_view))
+        .route("/direct-download/preview", post(direct::preview))
+        .route("/direct-download/install", post(direct::install))
+        .route("/direct-download/{id}/cancel", post(direct::cancel))
+        .route("/activity", get(direct::activity))
         .route("/doctor/runs", get(doctor::runs))
         .route("/doctor/runs/{id}/stop", post(doctor::stop))
         .route("/library/doctor", get(doctor::status).post(doctor::analyze))
@@ -141,8 +153,10 @@ pub fn router(state: App) -> Router {
         )
         .route("/library/doctor/optimize", post(doctor::optimize))
         .route("/watches", get(dashboard))
+        .route("/watches/sidebar", get(sidebar::watches_fragment))
         .route("/watch-status", get(watch_status))
         .route("/watches/{id}", get(watch::detail))
+        .route("/watches/{id}/artist-metrics", get(watch::artist_metrics))
         .route("/watches/{id}/tracks", get(watch::statuses))
         .route("/watches/{id}/tracks/download", post(watch::download_all))
         .route(
@@ -291,6 +305,7 @@ fn page_with_search(
                 <meta name="viewport" content="width=device-width, initial-scale=1" />
                 <meta name="color-scheme" content=scheme(theme) />
                 <title>{format!("{title} | Librarian")}</title>
+                <script inner_html=include_str!("assets/initial-layout.js")></script>
                 <link rel="icon" href="/assets/librarian.svg" type="image/svg+xml" />
                 <link rel="stylesheet" href="/assets/aikyatchi.css" />
                 <link rel="stylesheet" href="/assets/audio-audit.css" />
@@ -372,17 +387,7 @@ fn watch_interval(minutes: u32) -> String {
 }
 
 fn watch_name(watch: &Watch) -> String {
-    if let Some(name) = &watch.source_name {
-        return name.clone();
-    }
-    if !watch.label.is_empty() {
-        return watch.label.clone();
-    }
-    match Source::parse(&watch.url) {
-        Ok(Source::Handle(url)) => url.rsplit('/').next().unwrap_or("Artist").to_owned(),
-        Ok(Source::Artist(_)) => "Artist channel".into(),
-        _ => "Album release".into(),
-    }
+    watch.display_name()
 }
 
 fn watch_kind(source: Option<&Source>) -> &'static str {
@@ -572,6 +577,7 @@ async fn dashboard(
         page(theme, "Watchlist", NavPage::Watchlist, sidebar.as_deref(), view! {
             <main class="app-main">
                 <header class="page-heading"><h1>"Watchlist"</h1></header>
+                <sidebar::TaskActivity scope="watcher" />
                 <Section title="Add a watch" class="add-section">
                     <form method="post" action="/add" class="add-form" aria-label="Add a watch">
                         <WatchFields url=String::new() label=String::new() hint_id="add-link-hint".to_owned() />

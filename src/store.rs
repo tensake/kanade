@@ -1,4 +1,5 @@
 mod doctor;
+mod metrics;
 mod tracks;
 mod usage;
 
@@ -27,7 +28,7 @@ use tokio_rusqlite::{
 
 pub(crate) const PAGE_SIZE: i64 = 24;
 pub(crate) const DEFAULT_INTERVAL_MINUTES: u32 = 24 * 60;
-const COLUMNS: &str = "id, label, url, enabled, status, phase, revision, source_name, new_only, total_songs, total_albums, artwork, interval_minutes";
+const COLUMNS: &str = "id, label, url, enabled, status, phase, revision, source_name, new_only, total_songs, total_albums, artwork, interval_minutes, last_played";
 
 #[derive(Clone)]
 pub(crate) struct Store(Connection);
@@ -49,6 +50,23 @@ pub(crate) struct Watch {
     pub total_albums: Option<i64>,
     pub count_only: bool,
     pub interval_minutes: u32,
+    pub last_played: i64,
+}
+
+impl Watch {
+    pub fn display_name(&self) -> String {
+        if let Some(name) = &self.source_name {
+            return name.clone();
+        }
+        if !self.label.is_empty() {
+            return self.label.clone();
+        }
+        match Source::parse(&self.url) {
+            Ok(Source::Handle(url)) => url.rsplit('/').next().unwrap_or("Artist").to_owned(),
+            Ok(Source::Artist(_)) => "Artist channel".into(),
+            _ => "Album release".into(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -82,10 +100,11 @@ fn row(row: &Row<'_>) -> tokio_rusqlite::rusqlite::Result<Watch> {
         new_only: row.get(8)?,
         artwork: row.get(11)?,
         interval_minutes: row.get(12)?,
-        baseline: row.get(13)?,
+        last_played: row.get(13)?,
+        baseline: row.get(14)?,
         total_songs: row.get(9)?,
         total_albums: row.get(10)?,
-        count_only: row.get(14)?,
+        count_only: row.get(15)?,
     })
 }
 
@@ -276,6 +295,21 @@ impl Store {
                 )?;
                 tx.pragma_update(None, "user_version", 13)?;
             }
+            if version < 14 {
+                tx.execute("ALTER TABLE watches ADD COLUMN last_played INTEGER NOT NULL DEFAULT 0", [])?;
+                tx.pragma_update(None, "user_version", 14)?;
+            }
+            if version < 15 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS artist_metrics (
+                        url TEXT PRIMARY KEY,
+                        monthly_audience TEXT,
+                        subscribers TEXT,
+                        expires_at INTEGER NOT NULL
+                    );",
+                )?;
+                tx.pragma_update(None, "user_version", 15)?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -356,6 +390,24 @@ impl Store {
             .await?)
     }
 
+    pub async fn record_watch_playback(&self, path: &Path) -> Result<bool> {
+        let Some(path) = path.to_str().map(str::to_owned) else {
+            return Ok(false);
+        };
+        let updated = self
+            .0
+            .call(move |db| {
+                db.execute(
+                "UPDATE watches SET last_played=(SELECT coalesce(max(last_played),0)+1 FROM watches)
+                 WHERE id IN (SELECT t.watch_id FROM installed_tracks i
+                              JOIN watch_tracks t USING(track_key) WHERE i.path=?1)",
+                [path],
+            )
+            })
+            .await?;
+        Ok(updated != 0)
+    }
+
     pub async fn save(
         &self,
         id: Option<i64>,
@@ -397,6 +449,7 @@ impl Store {
                      catalog_ready=CASE WHEN url=?1 THEN catalog_ready ELSE 0 END,
                      total_songs=CASE WHEN url=?1 THEN total_songs END,
                      total_albums=CASE WHEN url=?1 THEN total_albums END,
+                     last_played=CASE WHEN url=?1 THEN last_played ELSE 0 END,
                      label=?, url=?, enabled=?, status=?, phase=?,
                      revision=revision+1, next_scan=0, interval_minutes=coalesce(?,interval_minutes) WHERE id=?",
                     params![url, label, url, enabled, status, phase, interval_minutes, id],
@@ -508,6 +561,7 @@ mod tests {
             db.execute_batch(
                 "PRAGMA user_version=9;
                  ALTER TABLE watches DROP COLUMN interval_minutes;
+                 ALTER TABLE watches DROP COLUMN last_played;
                  DROP TABLE doctor_sidecar_retries;
                  DROP TABLE library_storage_history;
                  INSERT INTO watches(id,label,url,enabled,status,phase,catalog_ready,next_scan)
@@ -535,6 +589,47 @@ mod tests {
         assert!(active.count_only);
         assert!(reopened.claim().await?.is_none());
         assert_eq!(reopened.tracks(1, true).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn playback_updates_all_matching_watches_and_survives_reopening() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let store = Store::open(data.path()).await?;
+        store.0.call(|db| {
+            db.execute_batch(
+                "INSERT INTO watches(id,label,url,enabled,status,phase) VALUES
+                    (1,'Artist','https://music.youtube.com/@artist',0,'Paused','paused'),
+                    (2,'Album','https://music.youtube.com/browse/MPREalbum',0,'Paused','paused'),
+                    (3,'Other','https://music.youtube.com/@other',0,'Paused','paused');
+                 INSERT INTO watch_tracks(watch_id,track_key,title,album,position,available,payload) VALUES
+                    (1,'shared','Song','Album',1,1,'{}'), (2,'shared','Song','Album',1,1,'{}'),
+                    (3,'other','Other','Other',1,1,'{}');
+                 INSERT INTO installed_tracks(track_key,path) VALUES
+                    ('shared','/music/shared.mp3'), ('other','/music/other.mp3');",
+            )
+        }).await?;
+
+        assert!(
+            store
+                .record_watch_playback(Path::new("/music/other.mp3"))
+                .await?
+        );
+        assert!(
+            store
+                .record_watch_playback(Path::new("/music/shared.mp3"))
+                .await?
+        );
+        assert!(
+            !store
+                .record_watch_playback(Path::new("/music/unmatched.mp3"))
+                .await?
+        );
+        drop(store);
+
+        let watches = Store::open(data.path()).await?.watches().await?;
+        assert_eq!(watches[0].last_played, watches[1].last_played);
+        assert!(watches[0].last_played > watches[2].last_played);
         Ok(())
     }
 

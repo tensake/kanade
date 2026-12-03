@@ -11,6 +11,7 @@ AUDIO_AUDIT_GITHUB_TOKEN="$(gh auth token)" docker compose up -d --build
 ```
 
 Open [Librarian](http://localhost:8080). Set `MUSIC_HOST_DIR` to your Navidrome library or use the default `./music`.
+Set `YOUTUBE_API_KEY` to enable subscriber counts from the YouTube Data API. Artist watches also display the monthly audience and subscriber counts published on YouTube Music when available. Retrieved statistics are cached in SQLite for 30 days.
 
 ## Library Doctor
 
@@ -21,6 +22,8 @@ Doctor defaults to **Keep original format**, the layout from **Settings → Down
 Deduplication is off by default. When enabled, Doctor compares decoded audio and matching title and album tags. It moves extra copies into `.audio-audit-doctor-duplicates` inside the music directory, where you can recover them. A library file that has changed since analysis needs a fresh analysis.
 
 ## Use
+
+- In **Direct Download**, look up a YouTube song, YouTube Music artist, or official album link. Review the track list and select **Install** to download it with the previewed format, layout, and sidecar settings. The Downloads section shows progress and lets you cancel queued or active jobs. Direct downloads do not create a watch.
 
 - Add a YouTube Music artist or official album link. **Only download new songs** records the existing catalog on the first successful scan and downloads later additions.
 - Open a watch to see its albums and tracks. If you delete a track that Librarian has recorded, use **Download** on its watch page to restore it.

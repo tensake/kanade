@@ -30,6 +30,46 @@ pub fn video(id: &str) -> bool {
     id.len() == 11 && token(id)
 }
 
+pub fn song_link(input: &str) -> Option<String> {
+    let url = Url::parse(input.trim()).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let id = match (url.host_str()?, url.path()) {
+        ("music.youtube.com" | "www.youtube.com" | "youtube.com" | "m.youtube.com", "/watch") => {
+            let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
+            let (_, id) = ids.next()?;
+            if ids.next().is_some() {
+                return None;
+            }
+            id.into_owned()
+        }
+        ("youtu.be", path) => path.strip_prefix('/')?.to_owned(),
+        _ => return None,
+    };
+    video(&id).then_some(id)
+}
+
+pub fn download_source(input: &str) -> Result<Source, &'static str> {
+    if let Ok(source) = Source::parse(input) {
+        return Ok(source);
+    }
+    let mut url = Url::parse(input.trim()).map_err(|_| INVALID)?;
+    if !matches!(
+        url.host_str(),
+        Some("www.youtube.com" | "youtube.com" | "m.youtube.com")
+    ) {
+        return Err(INVALID);
+    }
+    url.set_host(Some("music.youtube.com"))
+        .map_err(|_| INVALID)?;
+    Source::parse(url.as_str())
+}
+
 impl Source {
     pub fn parse(input: &str) -> Result<Self, &'static str> {
         let input = input.trim().replacen("https\\://", "https://", 1);
@@ -129,5 +169,21 @@ mod tests {
         ] {
             assert!(Source::parse(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn direct_links_pick_exact_videos_or_official_catalogs() {
+        for input in [
+            "https://music.youtube.com/watch?v=abcdefghijk&list=RDAMVMabcdefghijk",
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            "https://youtu.be/abcdefghijk?si=share",
+        ] {
+            assert_eq!(song_link(input).as_deref(), Some("abcdefghijk"));
+        }
+        assert!(song_link("https://www.youtube.com/watch?v=abcdefghijk&v=zyxwvutsrqp").is_none());
+        assert!(song_link("https://youtube.com.example/watch?v=abcdefghijk").is_none());
+        assert!(song_link("https://youtu.be/abcdefghijk/extra").is_none());
+        assert!(download_source("https://www.youtube.com/@someartist").is_ok());
+        assert!(download_source("https://www.youtube.com/playlist?list=PLwhatever").is_err());
     }
 }

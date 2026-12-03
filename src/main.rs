@@ -40,25 +40,45 @@ async fn main() -> Result<()> {
     .with_youtube_cookies(cookies.clone());
     let wake = Arc::new(Notify::new());
     let doctor = worker::doctor::Doctor::default();
+    let doctor_wake = Arc::new(Notify::new());
+    let direct = worker::direct::DirectDownloads::default();
+    let watch_activity = worker::activity::WatchActivity::default();
     let usage = worker::usage::LibraryUsage::new(library.root.clone());
     let app = App {
         store: store.clone(),
         wake: wake.clone(),
         music_root: library.root.clone(),
         doctor: doctor.clone(),
+        doctor_wake: doctor_wake.clone(),
+        direct: direct.clone(),
+        watch_activity: watch_activity.clone(),
+        library: library.clone(),
         cookies,
         usage: usage.clone(),
         playback: worker::playback::Playback::new(library.root.clone()),
     };
     let listener = TcpListener::bind(setting("LISTEN_ADDR", "0.0.0.0:8080")).await?;
     let usage_task = tokio::spawn(usage.record_history(store.clone()));
-    let mut worker = tokio::spawn(worker::run(
-        store,
-        wake,
+    let (watch_catalog, doctor_catalog, direct_catalog) = (
         catalog::Catalog::new()?,
-        library,
+        catalog::Catalog::new()?,
+        catalog::Catalog::new()?,
+    );
+    let mut worker = tokio::spawn(worker::run(
+        store.clone(),
+        wake,
+        watch_catalog,
+        library.clone(),
+        watch_activity,
+    ));
+    let mut doctor_worker = tokio::spawn(worker::run_doctor(
+        store.clone(),
+        doctor_wake,
+        doctor_catalog,
+        library.clone(),
         doctor,
     ));
+    let mut direct_worker = tokio::spawn(direct.run(store, library, direct_catalog));
     let server = axum::serve(listener, web::router(app)).with_graceful_shutdown(shutdown());
     let result = tokio::select! {
         result = server => result.context("Run the web server"),
@@ -66,10 +86,22 @@ async fn main() -> Result<()> {
             result.context("Scan worker exited")?;
             anyhow::bail!("Scan worker stopped unexpectedly");
         }
+        result = &mut doctor_worker => {
+            result.context("Doctor worker exited")?;
+            anyhow::bail!("Doctor worker stopped unexpectedly");
+        }
+        result = &mut direct_worker => {
+            result.context("Direct download worker exited")?;
+            anyhow::bail!("Direct download worker stopped unexpectedly");
+        }
     };
-    worker.abort();
+    for worker in [&worker, &doctor_worker, &direct_worker] {
+        worker.abort();
+    }
     usage_task.abort();
     let _ = worker.await;
+    let _ = doctor_worker.await;
+    let _ = direct_worker.await;
     let _ = usage_task.await;
     drop(worker_lock);
     result
