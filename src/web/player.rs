@@ -1,4 +1,4 @@
-use std::io::SeekFrom;
+use std::{io::SeekFrom, sync::Arc};
 
 use aikyatchi::{
     Button, ButtonSize, ButtonType, ButtonVariant, EmptyState, Link, MusicPlayerControls,
@@ -14,12 +14,15 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use crate::worker::playback::{AudioFile, artwork_url};
+use crate::worker::{
+    playback::{AudioFile, artwork_url},
+    usage::LibrarySong,
+};
 
-use super::{App, CLOSE, icon, internal_error, page, theme};
+use super::{App, CLOSE, NavPage, icon, internal_error, page, sidebar_watches, theme};
 
 const PLAY: &str = "m8 5 12 7-12 7z";
-const SONGS_PER_PAGE: usize = 60;
+pub(super) const SONGS_PER_PAGE: usize = 60;
 
 #[component]
 pub(super) fn Player() -> impl IntoView {
@@ -76,35 +79,72 @@ pub(super) struct SongQuery {
     page: Option<usize>,
 }
 
+impl SongQuery {
+    pub(super) fn text(&self) -> String {
+        self.q
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(120)
+            .collect()
+    }
+
+    pub(super) fn page(&self) -> usize {
+        self.page.unwrap_or(1).max(1)
+    }
+}
+
+pub(super) fn song_credit(song: &LibrarySong) -> String {
+    match (song.artist.is_empty(), song.album.is_empty()) {
+        (false, false) => format!("{} · {}", song.artist, song.album),
+        (false, true) => song.artist.clone(),
+        (true, false) => song.album.clone(),
+        _ => String::new(),
+    }
+}
+
+pub(super) fn song_row(song: Arc<LibrarySong>) -> impl IntoView {
+    let credit = song_credit(&song);
+    view! {
+        <li class="library-song" data-song-entry="">
+            <TrackCover title=song.title.clone() artist=song.artist.clone() album=song.album.clone()
+                url=Some(song.url.clone()) mime=Some(song.mime) />
+            <div class="library-song-info">
+                <strong>{song.title.clone()}</strong>
+                <span class="library-song-credit">{credit}</span>
+            </div>
+        </li>
+    }
+}
+
 pub(super) async fn songs(
     State(app): State<App>,
     Query(query): Query<SongQuery>,
     headers: HeaderMap,
 ) -> Response {
     let theme = theme(&headers);
-    let inventory = match app.usage.snapshot().await {
+    let (inventory, watches) = tokio::join!(app.usage.snapshot(), sidebar_watches(&app.store));
+    let inventory = match inventory {
         Ok(inventory) => inventory,
         Err(error) => return internal_error(error, theme),
     };
-    let query_text: String = query
-        .q
-        .as_deref()
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(120)
-        .collect();
-    let search = query_text.to_lowercase();
-    let requested = query.page.unwrap_or(1).max(1);
+    let query_text = query.text();
+    let matching = match inventory.search(&query_text).await {
+        Ok(matching) => matching,
+        Err(error) => return internal_error(error, theme),
+    };
+    let last_page = matching.songs.len().div_ceil(SONGS_PER_PAGE).max(1);
+    let requested = query.page().min(last_page);
+    let fallback = matching.fallback;
     let offset = requested.saturating_sub(1).saturating_mul(SONGS_PER_PAGE);
-    let mut matching = inventory.songs.iter().filter(|song| song.matches(&search));
     let entries: Vec<_> = matching
-        .by_ref()
+        .songs
+        .into_iter()
         .skip(offset)
         .take(SONGS_PER_PAGE)
-        .cloned()
         .collect();
-    let has_next = matching.next().is_some();
+    let has_next = requested < last_page;
     let url = |number: usize| {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("q", &query_text)
@@ -116,26 +156,8 @@ pub(super) async fn songs(
     let next = has_next.then(|| url(requested + 1));
     Owner::new().with(|| {
         let empty = entries.is_empty();
-        let rows = entries.into_iter().map(|song| {
-            view! {
-                <li class="library-song" data-song-entry="">
-                    <TrackCover title=song.title.clone() artist=song.artist.clone() album=song.album.clone()
-                        url=Some(song.url.clone()) mime=Some(song.mime) />
-                    <div class="library-song-info">
-                        <strong>{song.title.clone()}</strong>
-                        <span class="library-song-credit">
-                            {match (song.artist.is_empty(), song.album.is_empty()) {
-                                (false, false) => format!("{} · {}", song.artist, song.album),
-                                (false, true) => song.artist.clone(),
-                                (true, false) => song.album.clone(),
-                                _ => String::new(),
-                            }}
-                        </span>
-                    </div>
-                </li>
-            }
-        }).collect_view();
-        page(theme, "Library songs", "library", view! {
+        let rows = entries.into_iter().map(song_row).collect_view();
+        page(theme, "Library songs", NavPage::Library, watches.as_deref(), view! {
             <main class="app-main">
                 <Link href="/".to_owned()>"Back to Library"</Link>
                 <header class="page-heading"><h1>"Songs"</h1></header>
@@ -144,6 +166,7 @@ pub(super) async fn songs(
                         aria-label="Search songs" placeholder="Search songs, artists or albums" />
                     <Button kind=ButtonType::Submit>"Search"</Button>
                 </form>
+                {fallback.then(|| view! { <p>"Closest tracks in your library"</p> })}
                 {if empty {
                     view! { <EmptyState title="No songs found" /> }.into_any()
                 } else {

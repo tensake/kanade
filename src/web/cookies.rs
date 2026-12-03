@@ -15,7 +15,7 @@ pub(super) fn CookieSettings(
 ) -> impl IntoView {
     view! {
         <Section title="YouTube cookies" flush=true class="download-cookies ak-stack">
-            <p>"Audio Audit uses these cookies to retry audio downloads that require age verification."</p>
+            <p>"Librarian uses these cookies to retry audio downloads that require age verification."</p>
             <div><Badge tone=if imported { Tone::Success } else { Tone::Neutral }>
                 {if imported { "Cookie file imported" } else { "No cookie file imported" }}
             </Badge></div>

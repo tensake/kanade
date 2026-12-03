@@ -1,3 +1,5 @@
+mod search;
+
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -78,8 +80,18 @@ impl LibrarySong {
         })
     }
 
-    pub fn matches(&self, query: &str) -> bool {
-        query.is_empty() || self.sort_title.contains(query) || self.search_credits.contains(query)
+    fn match_rank(&self, query: &str) -> Option<u8> {
+        if self.sort_title == query {
+            Some(0)
+        } else if self.sort_title.starts_with(query) {
+            Some(1)
+        } else if self.sort_title.contains(query) {
+            Some(2)
+        } else if self.search_credits.contains(query) {
+            Some(3)
+        } else {
+            None
+        }
     }
 }
 

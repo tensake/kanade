@@ -14,7 +14,7 @@ use serde::Deserialize;
 use crate::{catalog::source::Source, settings::AudioFormat, worker::doctor::Options};
 
 use super::{
-    App, REMOVE, SAVE, icon, internal_error, message, page, same_site, theme, watch_kind,
+    App, NavPage, REMOVE, SAVE, icon, internal_error, message, page, same_site, theme, watch_kind,
     watch_name,
 };
 
@@ -113,16 +113,18 @@ pub(super) async fn page_view(
     });
     let resume_hidden = resume.is_none();
     let content = Owner::new().with(|| {
+        let watch_options = watches.iter().map(|watch| {
+            let name = watch_name(watch);
+            let kind = watch_kind(Source::parse(&watch.url).ok().as_ref());
+            let id = watch.id;
+            view! { <option value=id.to_string() selected=selected == Some(id)>{format!("{name} ({kind})")}</option> }
+        }).collect_view();
         let scope = view! {
             <form class="doctor-scope" method="get" action="/doctor" aria-label="Change Doctor scope">
                 <Field label="Artist or album" hint="Switches the Doctor view immediately." hint_id="doctor-scope-hint">
                     <select class="ak-input" name="scope" aria-describedby="doctor-scope-hint" data-doctor-scope="">
                         <option value="all" selected=selected.is_none()>"All"</option>
-                        {watches.into_iter().map(|watch| {
-                            let name = watch_name(&watch);
-                            let kind = watch_kind(Source::parse(&watch.url).ok().as_ref());
-                            view! { <option value=watch.id.to_string() selected=selected == Some(watch.id)>{format!("{name} ({kind})")}</option> }
-                        }).collect_view()}
+                        {watch_options}
                         {removed.map(|id| view! { <option value=id.to_string() selected=selected == Some(id)>"Removed watch"</option> })}
                     </select>
                 </Field>
@@ -131,7 +133,7 @@ pub(super) async fn page_view(
                 <Link href=resume.unwrap_or_else(|| "/doctor".into()) class="doctor-resume">"View latest Doctor run"</Link>
             </div>
         };
-        page(theme, "Doctor", "doctor", view! {
+        page(theme, "Doctor", NavPage::Doctor, Some(&watches), view! {
             <main class="app-main">
                 <header class="page-heading"><h1>"Doctor"</h1></header>
                 {panel(settings.layout, selected, removed.is_some() && selected == removed, scope)}

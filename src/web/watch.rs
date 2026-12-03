@@ -88,7 +88,11 @@ pub(super) async fn detail(
         Ok(None) => return message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
         Err(error) => return internal_error(error, theme),
     };
-    let tracks = match track_statuses(&app.store, id, app.music_root).await {
+    let (tracks, watches) = tokio::join!(
+        track_statuses(&app.store, id, app.music_root),
+        sidebar_watches(&app.store),
+    );
+    let tracks = match tracks {
         Ok(tracks) => tracks,
         Err(error) => return internal_error(error, theme),
     };
@@ -103,7 +107,7 @@ pub(super) async fn detail(
         let catalog = if empty {
             view! {
                 <Section title="Songs" flush=true>
-                    <EmptyState title="No tracks yet" description="Tracks will appear after Audio Audit scans this watch." />
+                    <EmptyState title="No tracks yet" description="Tracks will appear after Librarian scans this watch." />
                 </Section>
             }.into_any()
         } else if artist {
@@ -112,9 +116,8 @@ pub(super) async fn detail(
             let rows = track_rows(id, &tracks, TrackListKind::Release);
             view! { <Section title="Songs" flush=true>{rows}</Section> }.into_any()
         };
-        page(theme, "Watch details", "watches", view! {
+        page(theme, "Watch details", NavPage::Watch(id), watches.as_deref(), view! {
             <main class="app-main watch-detail">
-                <Link href="/watches".to_owned()>"All watches"</Link>
                 <header class="watch-hero" data-kind=kind>
                     {artwork.map(|url| view! {
                         <img class="watch-hero-image" src=url alt="" width="1200" height="600"

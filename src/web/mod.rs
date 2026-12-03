@@ -2,6 +2,8 @@ mod cookies;
 mod doctor;
 mod library;
 mod player;
+mod search;
+mod sidebar;
 mod usage;
 mod watch;
 
@@ -10,7 +12,6 @@ use std::{path::PathBuf, sync::Arc};
 use aikyatchi::{
     Badge, Button, ButtonType, ButtonVariant, Checkbox, EmptyState, Field, Link, NavItem, NavList,
     Notice, PickerItem, Section, SegmentedPicker, ThemeId, ThemeScope, ThemeSelector, Tone,
-    UnderlineNav,
 };
 use axum::{
     Form, Json, Router,
@@ -22,6 +23,8 @@ use axum::{
 use leptos::{children::ViewFn, prelude::*};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+
+use self::sidebar::{NavPage, sidebar_watches};
 
 use crate::{
     catalog::source::Source,
@@ -124,6 +127,7 @@ pub fn router(state: App) -> Router {
         .route("/library/overview", get(library::overview))
         .route("/library/usage/history", get(usage::history))
         .route("/library/songs", get(player::songs))
+        .route("/search", get(search::results))
         .route("/library/audio/{token}", get(player::audio))
         .route("/library/artwork/{token}", get(player::artwork))
         .route("/doctor", get(doctor::page_view))
@@ -201,8 +205,8 @@ pub fn router(state: App) -> Router {
             }),
         )
         .route(
-            "/assets/audio-audit.svg",
-            get(|| async { asset("image/svg+xml", include_str!("assets/audio-audit.svg")) }),
+            "/assets/librarian.svg",
+            get(|| async { asset("image/svg+xml", include_str!("assets/librarian.svg")) }),
         )
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .layer(DefaultBodyLimit::max(8 * 1024))
@@ -263,23 +267,31 @@ const PALETTE: &str = "M12 3a9 9 0 1 0 0 18h1.3a1.7 1.7 0 0 0 1-3.1 1.5 1.5 0 0 
 fn page(
     theme: ThemeId,
     title: &'static str,
-    current: &'static str,
+    current: NavPage,
+    watches: Option<&[Watch]>,
     content: impl IntoView + 'static,
 ) -> Html<String> {
-    let nav = vec![
-        NavItem::new("library", "Library", "/"),
-        NavItem::new("doctor", "Doctor", "/doctor"),
-        NavItem::new("watches", "Watchlist", "/watches"),
-        NavItem::new("settings", "Settings", "/settings"),
-    ];
+    page_with_search(theme, title, current, watches, "", content)
+}
+
+fn page_with_search(
+    theme: ThemeId,
+    title: &'static str,
+    current: NavPage,
+    watches: Option<&[Watch]>,
+    query: &str,
+    content: impl IntoView + 'static,
+) -> Html<String> {
+    let sidebar = sidebar::render(current, watches);
+    let search = search::form(query.to_owned());
     let document = view! {
         <html lang="en">
             <head>
                 <meta charset="utf-8" />
                 <meta name="viewport" content="width=device-width, initial-scale=1" />
                 <meta name="color-scheme" content=scheme(theme) />
-                <title>{format!("{title} | Audio Audit")}</title>
-                <link rel="icon" href="/assets/audio-audit.svg" type="image/svg+xml" />
+                <title>{format!("{title} | Librarian")}</title>
+                <link rel="icon" href="/assets/librarian.svg" type="image/svg+xml" />
                 <link rel="stylesheet" href="/assets/aikyatchi.css" />
                 <link rel="stylesheet" href="/assets/audio-audit.css" />
                 <script type="module" src="/assets/aikyatchi.js"></script>
@@ -288,15 +300,8 @@ fn page(
             </head>
             <body>
                 <ThemeScope theme=theme class="app">
-                    <header class="app-header">
-                        <div class="app-header-inner">
-                            <Link href="/".to_owned() class="app-name">
-                                <img src="/assets/audio-audit.svg" alt="" width="34" height="34" />
-                                "Audio Audit"
-                            </Link>
-                            <UnderlineNav items=nav current=current.to_owned() label="Primary navigation" />
-                        </div>
-                    </header>
+                    {sidebar}
+                    {search}
                     <div data-app-view="">{content}</div>
                     <p class="app-navigation-status ak-visually-hidden" role="status" data-navigation-status=""></p>
                     <player::Player />
@@ -538,7 +543,11 @@ async fn dashboard(
     headers: HeaderMap,
 ) -> Response {
     let theme = theme(&headers);
-    let mut watches = match app.store.page(paging.after.max(0)).await {
+    let (watches, sidebar) = tokio::join!(
+        app.store.page(paging.after.max(0)),
+        sidebar_watches(&app.store)
+    );
+    let mut watches = match watches {
         Ok(watches) => watches,
         Err(error) => return internal_error(error, theme),
     };
@@ -560,7 +569,7 @@ async fn dashboard(
         } else {
             watches.into_iter().map(|watch| view! { <WatchCard watch=watch /> }).collect_view().into_any()
         };
-        page(theme, "Watchlist", "watches", view! {
+        page(theme, "Watchlist", NavPage::Watchlist, sidebar.as_deref(), view! {
             <main class="app-main">
                 <header class="page-heading"><h1>"Watchlist"</h1></header>
                 <Section title="Add a watch" class="add-section">
@@ -592,8 +601,9 @@ async fn dashboard(
 
 async fn edit_page(State(app): State<App>, Path(id): Path<i64>, headers: HeaderMap) -> Response {
     let theme = theme(&headers);
-    match app.store.watch(id).await {
-        Ok(Some(watch)) => Owner::new().with(|| page(theme, "Edit watch", "watches", view! {
+    let (watch, sidebar) = tokio::join!(app.store.watch(id), sidebar_watches(&app.store));
+    match watch {
+        Ok(Some(watch)) => Owner::new().with(|| page(theme, "Edit watch", NavPage::Watch(id), sidebar.as_deref(), view! {
             <main class="app-main">
                 <header class="page-heading"><h1>"Edit watch"</h1></header>
                 <Section flush=true class="edit-page"><EditFields watch=watch in_dialog=false /></Section>
@@ -607,6 +617,7 @@ async fn edit_page(State(app): State<App>, Path(id): Path<i64>, headers: HeaderM
 fn settings_page(
     theme: ThemeId,
     current: &'static str,
+    watches: Option<&[Watch]>,
     content: impl IntoView + 'static,
 ) -> Html<String> {
     let nav = vec![
@@ -618,7 +629,8 @@ fn settings_page(
     page(
         theme,
         "Settings",
-        "settings",
+        NavPage::Settings,
+        watches,
         view! {
             <main class="app-main">
                 <header class="page-heading"><h1>"Settings"</h1></header>
@@ -631,8 +643,9 @@ fn settings_page(
     )
 }
 
-async fn appearance(headers: HeaderMap) -> Html<String> {
+async fn appearance(State(app): State<App>, headers: HeaderMap) -> Html<String> {
     let theme = theme(&headers);
+    let watches = sidebar_watches(&app.store).await;
     let schemes = serde_json::to_string(
         &ThemeId::ALL
             .iter()
@@ -640,7 +653,7 @@ async fn appearance(headers: HeaderMap) -> Html<String> {
             .collect::<std::collections::BTreeMap<_, _>>(),
     )
     .expect("theme schemes are serializable");
-    Owner::new().with(|| settings_page(theme, "appearance", view! {
+    Owner::new().with(|| settings_page(theme, "appearance", watches.as_deref(), view! {
         <Section title="Appearance" flush=true class="settings-panel">
             <form method="post" action="/settings/theme" class="ak-stack" aria-label="Appearance"
                 data-theme-form=schemes>
@@ -656,6 +669,7 @@ async fn appearance(headers: HeaderMap) -> Html<String> {
 
 fn download_page(
     theme: ThemeId,
+    watches: Option<&[Watch]>,
     form: DownloadsForm,
     feedback: Option<(Tone, String)>,
     cookies_imported: bool,
@@ -667,7 +681,7 @@ fn download_page(
             .map(|format| PickerItem::new(format.extension(), format.label()))
             .collect();
         let selected = Signal::derive(move || form.format.clone());
-        settings_page(theme, "downloads", view! {
+        settings_page(theme, "downloads", watches, view! {
             <Section title="Downloads" flush=true class="settings-panel">
                 <form method="post" action="/settings/downloads" class="ak-stack downloads-form" aria-label="Download settings">
                     {feedback.map(|(tone, text)| view! { <Notice tone=tone announce=true>{text}</Notice> })}
@@ -733,6 +747,7 @@ async fn downloads(
                 .then(|| (Tone::Success, "Download settings saved.".into()));
             download_page(
                 theme,
+                sidebar_watches(&app.store).await.as_deref(),
                 DownloadsForm {
                     format: settings.format.extension().into(),
                     layout: settings.layout,
@@ -769,6 +784,7 @@ async fn save_downloads(
                 StatusCode::BAD_REQUEST,
                 download_page(
                     theme,
+                    sidebar_watches(&app.store).await.as_deref(),
                     form,
                     Some((Tone::Danger, error.to_string())),
                     imported,
@@ -915,7 +931,8 @@ fn message(status: StatusCode, theme: ThemeId, reason: &'static str) -> Response
             page(
                 theme,
                 "Request problem",
-                "watches",
+                NavPage::Watchlist,
+                None,
                 view! {
                     <main class="app-main">
                         <Section title="Request problem" flush=true>

@@ -10,7 +10,7 @@ use leptos::prelude::*;
 use crate::catalog::source::Source;
 
 use super::usage::{self, UsageQuery};
-use super::{App, doctor::RunList, internal_error, page, theme, watch_kind, watch_name};
+use super::{App, NavPage, doctor::RunList, internal_error, page, theme, watch_kind, watch_name};
 
 pub(super) async fn page_view(
     State(app): State<App>,
@@ -66,14 +66,16 @@ pub(super) async fn page_view(
         let entries = if watches.is_empty() {
             view! { <EmptyState title="No watches yet" /> }.into_any()
         } else {
-            let cards = watches.into_iter().map(|watch| {
-                let name = watch_name(&watch);
+            let cards = watches.iter().map(|watch| {
+                let name = watch_name(watch);
                 let kind = watch_kind(Source::parse(&watch.url).ok().as_ref());
+                let href = format!("/watches/{}", watch.id);
+                let artwork = watch.artwork.clone();
                 view! {
                     <li>
-                        <Link href=format!("/watches/{}", watch.id) class="library-watch-card">
+                        <Link href=href class="library-watch-card">
                             <span class="library-watch-cover" data-kind=kind>
-                                {watch.artwork.map(|url| view! {
+                                {artwork.map(|url| view! {
                                     <img src=url alt="" width="240" height="240" loading="lazy" referrerpolicy="no-referrer" />
                                 })}
                             </span>
@@ -85,11 +87,10 @@ pub(super) async fn page_view(
             }).collect_view();
             view! { <ul id="library-watch-grid" class="library-watch-grid" role="list">{cards}</ul> }.into_any()
         };
-        page(theme, "Library", "library", view! {
+        page(theme, "Library", NavPage::Library, Some(&watches), view! {
             <main class="app-main">
-                <header class="page-heading library-heading">
+                <header class="page-heading">
                     <h1>"Library"</h1>
-                    <Link href="/library/songs".to_owned()>"Browse songs"</Link>
                 </header>
                 <dl class="library-stats" aria-label="Library totals" data-library-stats=""
                     data-overview-failed=totals.is_none().then_some("")>
