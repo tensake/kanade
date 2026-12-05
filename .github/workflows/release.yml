@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -14,17 +20,19 @@ jobs:
     runs-on: ubuntu-24.04-arm
     env:
       IMAGE: ghcr.io/${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Build Raspberry Pi image
         env:
           AIKYATCHI_DEPLOY_KEY: ${{ secrets.AIKYATCHI_DEPLOY_KEY }}
         run: |
-          version=${GITHUB_REF_NAME#v}
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+          version=${RELEASE_TAG#v}
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
              ! grep -Fxq "version = \"$version\"" Cargo.toml; then
             echo 'The release tag must match the version in Cargo.toml.' >&2
             exit 1
@@ -34,15 +42,15 @@ jobs:
           printf '%s\n' "$AIKYATCHI_DEPLOY_KEY" | ssh-add -
           docker buildx build --load --platform linux/arm64 --ssh default \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
             --label "org.opencontainers.image.version=$version" \
-            --tag "$IMAGE:$GITHUB_REF_NAME" .
+            --tag "$IMAGE:$RELEASE_TAG" .
 
       - name: Smoke test the image
         run: |
-          test "$(docker image inspect --format '{{.Architecture}}' "$IMAGE:$GITHUB_REF_NAME")" = arm64
+          test "$(docker image inspect --format '{{.Architecture}}' "$IMAGE:$RELEASE_TAG")" = arm64
           docker run --detach --name audio-audit --tmpfs /data --tmpfs /music \
-            --publish 127.0.0.1:8080:8080 "$IMAGE:$GITHUB_REF_NAME"
+            --publish 127.0.0.1:8080:8080 "$IMAGE:$RELEASE_TAG"
           trap 'docker logs audio-audit; docker rm --force audio-audit' EXIT
           curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 2 \
             http://127.0.0.1:8080/health
@@ -54,11 +62,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:$GITHUB_REF_NAME"
-          docker tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:latest"
+          docker push "$IMAGE:$RELEASE_TAG"
+          docker tag "$IMAGE:$RELEASE_TAG" "$IMAGE:latest"
           docker push "$IMAGE:latest"
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-              --notes "Raspberry Pi (64-bit ARM) image \`$IMAGE:$GITHUB_REF_NAME\`. See the README for setup." \
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
+              --notes "Raspberry Pi (64-bit ARM) image \`$IMAGE:$RELEASE_TAG\`. See the README for setup." \
               compose.release.yaml
           fi
