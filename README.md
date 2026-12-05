@@ -18,10 +18,8 @@ Enter the token at the Docker password prompt. Open `http://localhost:8080` on t
 
 ### Build from source
 
-Docker Compose needs GitHub access to the [Aikyatchi crate](https://github.com/kouzan-org/aikyatchi). With an authenticated GitHub CLI:
-
 ```sh
-AUDIO_AUDIT_GITHUB_TOKEN="$(gh auth token)" docker compose up -d --build
+docker compose up -d --build
 ```
 
 Open [Librarian](http://localhost:8080). Set `MUSIC_HOST_DIR` to your Navidrome library or use the default `./music`.

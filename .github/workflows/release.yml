@@ -28,8 +28,6 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Build Raspberry Pi image
-        env:
-          AIKYATCHI_DEPLOY_KEY: ${{ secrets.AIKYATCHI_DEPLOY_KEY }}
         run: |
           version=${RELEASE_TAG#v}
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
@@ -37,10 +35,7 @@ jobs:
             echo 'The release tag must match the version in Cargo.toml.' >&2
             exit 1
           fi
-          eval "$(ssh-agent -s)"
-          trap 'ssh-agent -k >/dev/null' EXIT
-          printf '%s\n' "$AIKYATCHI_DEPLOY_KEY" | ssh-add -
-          docker buildx build --load --platform linux/arm64 --ssh default \
+          docker buildx build --load --platform linux/arm64 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
             --label "org.opencontainers.image.version=$version" \

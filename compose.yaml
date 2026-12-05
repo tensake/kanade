@@ -2,8 +2,6 @@ services:
   audio-audit:
     build:
       context: .
-      secrets:
-        - github_token
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
@@ -23,7 +21,3 @@ services:
 
 volumes:
   watcher-data:
-
-secrets:
-  github_token:
-    environment: AUDIO_AUDIT_GITHUB_TOKEN
