@@ -47,7 +47,8 @@ jobs:
           docker run --detach --name audio-audit --tmpfs /data --tmpfs /music \
             --publish 127.0.0.1:8080:8080 "$IMAGE:$RELEASE_TAG"
           trap 'docker logs audio-audit; docker rm --force audio-audit' EXIT
-          curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 2 \
+          curl --fail --silent --show-error --max-time 3 \
+            --retry 15 --retry-all-errors --retry-delay 2 \
             http://127.0.0.1:8080/health
           docker exec audio-audit ffmpeg -version
           docker exec audio-audit yt-dlp --version
@@ -60,6 +61,7 @@ jobs:
           docker push "$IMAGE:$RELEASE_TAG"
           docker tag "$IMAGE:$RELEASE_TAG" "$IMAGE:latest"
           docker push "$IMAGE:latest"
+          docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG"
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
               --notes "Raspberry Pi (64-bit ARM) image \`$IMAGE:$RELEASE_TAG\`. See the README for setup." \

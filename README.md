@@ -14,7 +14,7 @@ docker compose -f compose.release.yaml pull
 docker compose -f compose.release.yaml up -d
 ```
 
-Enter the token at the Docker password prompt. Open `http://localhost:8080` on the Pi or use your reverse proxy. For an existing deployment, run Compose from the same project directory or use the same project name to retain the `watcher-data` volume. Set `AUDIO_AUDIT_IMAGE=ghcr.io/tensake/audio-audit:v0.4.0` in `.env` to pin this version.
+Enter the token at the Docker password prompt. Open `http://localhost:8080` on the Pi or use your reverse proxy. For an existing deployment, run Compose from the same project directory or use the same project name to retain the `watcher-data` volume. To pin a version, set `AUDIO_AUDIT_IMAGE` in `.env` to the full image tag shown in its GitHub release notes.
 
 ### Build from source
 
