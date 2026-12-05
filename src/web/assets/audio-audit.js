@@ -210,66 +210,6 @@ function bindPage(signal) {
         });
     }
 
-    const releaseCarousel = document.querySelector("[data-release-carousel]");
-    if (releaseCarousel) {
-        const shelf = releaseCarousel.querySelector(".release-shelf");
-        const controls = releaseCarousel.querySelector("[data-release-controls]");
-        const [previous, next] = controls.querySelectorAll("button");
-        const status = releaseCarousel.querySelector("[data-release-status]");
-        const cards = Array.from(shelf.children);
-        let pendingOffset;
-        let settledIndex = 0;
-
-        const end = () => Math.max(0, shelf.scrollWidth - shelf.clientWidth);
-        const step = () => cards.length > 1
-            ? cards[1].getBoundingClientRect().left - cards[0].getBoundingClientRect().left
-            : shelf.clientWidth;
-
-        function updateControls() {
-            const maxOffset = end();
-            controls.hidden = maxOffset <= 1;
-            previous.setAttribute("aria-disabled", String(shelf.scrollLeft <= 1));
-            next.setAttribute("aria-disabled", String(maxOffset - shelf.scrollLeft <= 1));
-        }
-
-        function scrollReleases(direction, button) {
-            if (button.getAttribute("aria-disabled") === "true") return;
-            const cardWidth = step();
-            const card = cards[0].getBoundingClientRect();
-            const track = shelf.getBoundingClientRect();
-            const inset = card.left - track.left + shelf.scrollLeft;
-            const visibleCards = Math.max(1, 1 + Math.floor((track.width - 2 * inset - card.width + 1) / cardWidth));
-            const offset = pendingOffset ?? shelf.scrollLeft;
-            pendingOffset = Math.max(0, Math.min(end(), offset + direction * visibleCards * cardWidth));
-            shelf.scrollTo({ left: pendingOffset });
-        }
-
-        function settle() {
-            pendingOffset = undefined;
-            updateControls();
-            const index = Math.floor((shelf.scrollLeft + 1) / step());
-            if (index !== settledIndex) {
-                settledIndex = index;
-                status.textContent = `Release ${index + 1} of ${cards.length}`;
-            }
-        }
-
-        previous.addEventListener("click", () => scrollReleases(-1, previous));
-        next.addEventListener("click", () => scrollReleases(1, next));
-        if ("onscrollend" in shelf) {
-            shelf.addEventListener("scrollend", settle);
-        } else {
-            let timer;
-            shelf.addEventListener("scroll", () => {
-                clearTimeout(timer);
-                timer = setTimeout(settle, 120);
-            }, { passive: true });
-        }
-        releaseCarousel.dataset.enhanced = "";
-        updateControls();
-        new ResizeObserver(updateControls).observe(shelf);
-    }
-
     const trackList = document.querySelector("[data-track-list]");
     if (trackList) {
         const downloadAll = document.querySelector(".watch-download-all");
@@ -283,7 +223,7 @@ function bindPage(signal) {
             if (!rows.has(id)) rows.set(id, []);
             rows.get(id).push({
                 catalog: row.dataset.trackCatalog,
-                badge: row.querySelector(".ak-badge"),
+                badge: row.querySelector(".track-status .ak-badge"),
                 play: row.querySelector("[data-play-track]"),
                 download: row.querySelector(".track-download"),
                 error: row.querySelector(".track-error"),
@@ -390,12 +330,14 @@ function bindPage(signal) {
         if (!track.playback) {
             link.removeAttribute("href");
             link.hidden = true;
+            link.dispatchEvent(new Event("audio-audit:track-source", { bubbles: true }));
             return;
         }
         link.setAttribute("href", track.playback);
         link.dataset.mime = track.mime ?? "";
         link.hidden = false;
         setPlaybackArtwork(link.parentElement, track.playback);
+        link.dispatchEvent(new Event("audio-audit:track-source", { bubbles: true }));
     }
 
     function setPlaybackArtwork(cover, playback) {

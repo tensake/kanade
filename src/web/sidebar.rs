@@ -7,7 +7,7 @@ use axum::{
 use leptos::prelude::*;
 
 use super::progress::TaskProgress;
-use super::{App, DOCTOR, Source, Store, Watch, icon, watch_kind, watch_name};
+use super::{ACCOUNT, App, DOCTOR, Source, Store, Watch, icon, watch_kind, watch_name};
 
 const MENU: &str = "M4 6h16M4 12h16M4 18h16";
 const LIBRARY: &str = "M4 5h4v14H4zM8 5h4v14H8zM14 6l4-1 4 13-4 1z";
@@ -57,6 +57,7 @@ pub(super) fn render(page: NavPage, watches: Option<&[Watch]>) -> impl IntoView 
         NavPage::Watch(id) => Some(id),
         _ => None,
     };
+    let username = super::auth::username();
     view! {
         <header class="app-sidebar" data-app-sidebar="">
             <div class="app-sidebar-brand">
@@ -77,6 +78,12 @@ pub(super) fn render(page: NavPage, watches: Option<&[Watch]>) -> impl IntoView 
             <div class="app-sidebar-footer">
                 <TaskActivity />
                 <small class="app-version">{concat!("v", env!("CARGO_PKG_VERSION"))}</small>
+                {username.map(|name| view! {
+                    <Link href="/settings/account".to_owned() class="app-account">
+                        <span class="app-account-icon">{icon(ACCOUNT).run()}</span>
+                        <span class="app-account-name">{name}</span>
+                    </Link>
+                })}
             </div>
         </header>
     }

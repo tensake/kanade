@@ -1,3 +1,5 @@
+import { mountSongAnnotations } from "./song-annotations.js";
+
 const panel = document.querySelector("[data-audio-player]");
 if (panel) mountPlayer(panel);
 
@@ -32,6 +34,9 @@ function mountPlayer(panel) {
     const previous = control("Previous track");
     const playButton = control("Play");
     const next = control("Next track");
+    const annotations = panel.querySelector("[data-annotation-controls]");
+    next.closest(".ak-player-group").after(annotations);
+    const loadAnnotations = mountSongAnnotations(annotations);
     const shuffleButton = control("Shuffle");
     const repeatButton = control("Repeat queue");
     const storageKey = "audio-audit.playback";
@@ -56,6 +61,23 @@ function mountPlayer(panel) {
     let request = 0;
     let reportedTrack;
     let playbackReport = Promise.resolve();
+    let navidromeReport = Promise.resolve();
+    let navidromeState;
+
+    function reportNavidrome(state, { force = false, final = false } = {}) {
+        const url = current?.url;
+        if (!url || (!force && (state === navidromeState || (state !== "playing" && !navidromeState)))) return;
+        navidromeState = state === "stopped" ? undefined : state;
+        const body = JSON.stringify({
+            state, position_ms: Math.max(0, Math.round(audio.currentTime * 1000)), rate: audio.playbackRate,
+        });
+        const send = () => fetch(`${url}/playback`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body, keepalive: true, signal: AbortSignal.timeout(15000),
+        }).catch(() => {});
+        if (final) void send();
+        else navidromeReport = navidromeReport.then(send);
+    }
 
     const mediaActions = {
         play: resume,
@@ -247,6 +269,7 @@ function mountPlayer(panel) {
         request++;
         wanted = false;
         audio.pause();
+        reportNavidrome("paused");
         syncMediaPlayback();
         syncPlay();
         buffering(false);
@@ -274,8 +297,12 @@ function mountPlayer(panel) {
 
     function choose(track, autoplay = true, from = 0) {
         const changed = current?.url !== track.url;
-        if (changed) reportedTrack = undefined;
+        if (changed) {
+            reportNavidrome("stopped");
+            reportedTrack = undefined;
+        }
         current = track;
+        if (changed) loadAnnotations(track.url);
         panel.hidden = false;
         title.textContent = track.artist ? `${track.title} · ${track.artist}` : track.title;
         title.title = title.textContent;
@@ -335,6 +362,7 @@ function mountPlayer(panel) {
     }
 
     audio.addEventListener("playing", () => {
+        reportNavidrome("playing");
         const url = current?.url;
         if (!url || reportedTrack === url) return;
         reportedTrack = url;
@@ -388,7 +416,19 @@ function mountPlayer(panel) {
     audio.addEventListener("pause", () => {
         if (audio.paused && !audio.ended && !audio.error && audio.readyState > 0) pause();
     });
-    audio.addEventListener("ended", () => { if (audio.ended) advance(1, true); });
+    audio.addEventListener("ended", () => {
+        if (!audio.ended) return;
+        reportNavidrome("stopped");
+        advance(1, true);
+    });
+    for (const event of ["seeked", "ratechange"]) {
+        audio.addEventListener(event, () => {
+            if (!audio.paused && navidromeState === "playing") reportNavidrome("playing", { force: true });
+        });
+    }
+    window.setInterval(() => {
+        if (!audio.paused && !audio.ended && navidromeState === "playing") reportNavidrome("playing", { force: true });
+    }, 20000);
     audio.addEventListener("volumechange", syncVolume);
     audio.addEventListener("error", () => {
         if (!current || !audio.error) return;
@@ -424,8 +464,10 @@ function mountPlayer(panel) {
     shuffleButton.addEventListener("click", () => { shuffle = !shuffle; setPressed(shuffleButton, shuffle); setOrder(current); });
     repeatButton.addEventListener("click", () => { repeat = !repeat; setPressed(repeatButton, repeat); });
     function closePlayer(restoreFocus) {
+        reportNavidrome("stopped");
         pause();
         current = null;
+        loadAnnotations(null);
         syncRows();
         syncMediaTrack();
         syncMediaPosition();
@@ -447,6 +489,7 @@ function mountPlayer(panel) {
 
     window.addEventListener("pagehide", () => {
         if (!current) return;
+        reportNavidrome("stopped", { final: true });
         try {
             sessionStorage.setItem(storageKey, JSON.stringify({ queue, order, current, wanted,
                 position: seekOnLoad || audio.currentTime, shuffle, repeat }));

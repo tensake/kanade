@@ -1,9 +1,11 @@
 use std::{io::SeekFrom, sync::Arc};
 
 use aikyatchi::{
-    Button, ButtonSize, ButtonType, ButtonVariant, EmptyState, Link, MusicPlayerControls,
+    Button, ButtonSize, ButtonVariant, EmptyState, Link, MusicPlayerControls, SearchInput,
+    SearchOptions,
 };
 use axum::{
+    Json,
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, Method, StatusCode, header},
@@ -28,12 +30,14 @@ pub(super) const SONGS_PER_PAGE: usize = 60;
 pub(super) fn Player() -> impl IntoView {
     let noop = Callback::new(|()| {});
     let number = Callback::new(|_: f64| {});
+    let annotations = super::navidrome::annotation_controls(None, None, true);
     view! {
         <aside class="floating-audio" aria-label="Now playing" data-audio-player="" hidden=true>
             <audio preload="none" data-player-media=""></audio>
             <MusicPlayerControls track_title=Signal::stored(String::new()) current_time=0.0 duration=0.0
                 playing=false volume=1.0 on_play_toggle=noop on_previous=noop on_next=noop
                 on_shuffle_toggle=noop on_repeat_toggle=noop on_seek=number on_volume_change=number on_mute_toggle=noop />
+            {annotations}
             <p class="floating-audio-error" data-player-error="" role="status" hidden=true></p>
             <div class="floating-audio-close">
                 <Button variant=ButtonVariant::Ghost size=ButtonSize::Small icon=icon(CLOSE)
@@ -104,8 +108,15 @@ pub(super) fn song_credit(song: &LibrarySong) -> String {
     }
 }
 
-pub(super) fn song_row(song: Arc<LibrarySong>) -> impl IntoView {
+pub(super) fn song_row(
+    song: Arc<LibrarySong>,
+    navidrome: &crate::navidrome::Catalog,
+) -> impl IntoView + use<> {
     let credit = song_credit(&song);
+    let annotations = super::navidrome::song_annotations(
+        Some(&song.url),
+        navidrome.song_for_url(&song.url, &song.title, &song.artist, &song.album),
+    );
     view! {
         <li class="library-song" data-song-entry="">
             <TrackCover title=song.title.clone() artist=song.artist.clone() album=song.album.clone()
@@ -114,6 +125,7 @@ pub(super) fn song_row(song: Arc<LibrarySong>) -> impl IntoView {
                 <strong>{song.title.clone()}</strong>
                 <span class="library-song-credit">{credit}</span>
             </div>
+            {annotations}
         </li>
     }
 }
@@ -154,18 +166,23 @@ pub(super) async fn songs(
     };
     let previous = (requested > 1).then(|| url(requested - 1));
     let next = has_next.then(|| url(requested + 1));
+    let navidrome = super::navidrome::page_catalog(&app, &headers).await;
     Owner::new().with(|| {
         let empty = entries.is_empty();
-        let rows = entries.into_iter().map(song_row).collect_view();
+        let rows = entries.into_iter().map(|song| song_row(song, &navidrome)).collect_view();
         page(theme, "Library songs", NavPage::Library, watches.as_deref(), view! {
             <main class="app-main">
                 <Link href="/".to_owned()>"Back to Library"</Link>
                 <header class="page-heading"><h1>"Songs"</h1></header>
-                <form class="library-song-search" method="get" action="/library/songs" role="search">
-                    <input type="search" name="q" class="ak-input" value=query_text maxlength="120"
-                        aria-label="Search songs" placeholder="Search songs, artists or albums" />
-                    <Button kind=ButtonType::Submit>"Search"</Button>
-                </form>
+                <search class="library-song-search">
+                    <SearchInput id="library-song-query" label="Search songs"
+                        action="/library/songs" value=Signal::stored(query_text)
+                        options=SearchOptions {
+                            placeholder: "Search songs, artists or albums".into(),
+                            max_recents: 0,
+                            ..Default::default()
+                        } />
+                </search>
                 {fallback.then(|| view! { <p>"Closest tracks in your library"</p> })}
                 {if empty {
                     view! { <EmptyState title="No songs found" /> }.into_any()
@@ -243,6 +260,20 @@ pub(super) async fn played(
         Err(error) => {
             eprintln!("Record watch playback: {error:#}");
             StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+pub(super) async fn report_playback(
+    State(app): State<App>,
+    Path(token): Path<String>,
+    Json(report): Json<crate::navidrome::PlaybackReport>,
+) -> StatusCode {
+    match app.navidrome.report(&app.usage, &token, report).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(error) => {
+            eprintln!("Report playback to Navidrome: {error:#}");
+            StatusCode::BAD_GATEWAY
         }
     }
 }

@@ -1,7 +1,9 @@
+mod auth;
 mod cookies;
 mod direct;
 mod doctor;
 mod library;
+mod navidrome;
 mod player;
 mod progress;
 mod search;
@@ -26,6 +28,8 @@ use leptos::{children::ViewFn, prelude::*};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+pub use auth::Auth;
+
 use self::sidebar::{NavPage, sidebar_watches};
 
 use crate::{
@@ -37,6 +41,8 @@ use crate::{
 
 #[derive(Clone)]
 pub struct App {
+    pub auth: Auth,
+    pub navidrome: crate::navidrome::Navidrome,
     pub store: Store,
     pub wake: Arc<Notify>,
     pub music_root: PathBuf,
@@ -66,6 +72,7 @@ struct WatchForm {
     interval: Option<String>,
     custom_interval: Option<String>,
     interval_unit: Option<String>,
+    return_to: Option<String>,
 }
 
 const INTERVAL_PRESETS: [u32; 6] = [60, 180, 360, 720, 1440, 2880];
@@ -136,6 +143,18 @@ pub fn router(state: App) -> Router {
         .route("/search", get(search::results))
         .route("/library/audio/{token}", get(player::audio))
         .route("/library/audio/{token}/played", post(player::played))
+        .route(
+            "/library/audio/{token}/playback",
+            post(player::report_playback),
+        )
+        .route(
+            "/library/audio/{token}/annotations",
+            get(navidrome::annotations).post(navidrome::edit_annotation),
+        )
+        .route(
+            "/navidrome/songs/{id}/annotations",
+            post(navidrome::edit_song),
+        )
         .route("/library/artwork/{token}", get(player::artwork))
         .route("/doctor", get(doctor::page_view))
         .route("/direct-download", get(direct::page_view))
@@ -163,6 +182,16 @@ pub fn router(state: App) -> Router {
             "/watches/{id}/tracks/{track}/download",
             post(watch::download),
         )
+        .route("/login", get(auth::login_page).post(auth::login))
+        .route("/logout", post(auth::logout))
+        .route(
+            "/settings/account",
+            get(auth::account_page).post(auth::save_account),
+        )
+        .route(
+            "/settings/navidrome",
+            get(navidrome::page_view).post(navidrome::save),
+        )
         .route("/settings", get(downloads))
         .route("/settings/downloads", get(downloads).post(save_downloads))
         .route("/settings/appearance", get(appearance))
@@ -173,6 +202,7 @@ pub fn router(state: App) -> Router {
         )
         .route("/add", post(add_watch))
         .route("/edit/{id}", get(edit_page).post(edit_watch))
+        .route("/watches/{id}/rescan", post(rescan_watch))
         .route("/remove/{id}", post(remove_watch))
         .route(
             "/assets/aikyatchi.css",
@@ -197,6 +227,15 @@ pub fn router(state: App) -> Router {
                 asset(
                     "text/javascript; charset=utf-8",
                     include_str!("assets/audio-audit.js"),
+                )
+            }),
+        )
+        .route(
+            "/assets/song-annotations.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("assets/song-annotations.js"),
                 )
             }),
         )
@@ -229,6 +268,10 @@ pub fn router(state: App) -> Router {
             post(cookies::import).layer(DefaultBodyLimit::max(MAX_COOKIE_BYTES + 8 * 1024)),
         )
         .route("/settings/downloads/cookies/remove", post(cookies::remove))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::protect,
+        ))
         .with_state(state)
 }
 
@@ -270,12 +313,14 @@ fn icon(path: &'static str) -> ViewFn {
 
 const ADD: &str = "M12 5v14M5 12h14";
 const EDIT: &str = "m14 6 4 4M5 19l4-.8L19 8a2.8 2.8 0 0 0-4-4L5.8 14.2 5 19Z";
+const RESCAN: &str = "M20 11a8 8 0 1 0-2.3 6M20 4v7h-7";
 const SAVE: &str = "m5 12 4 4L19 6";
 const CLOSE: &str = "m6 6 12 12M18 6 6 18";
 const REMOVE: &str = "M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 10v7m4-7v7";
-const LINK_OUT: &str = "M13 5h6v6m0-6-8 8m7 0v6H5V6h6";
 const DOWNLOAD: &str = "M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4";
 const DOCTOR: &str = "M12 8v8m-4-4h8M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z";
+const ACCOUNT: &str = "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z";
+const HEADPHONES: &str = "M3 14v-2a9 9 0 0 1 18 0v2M3 14h2a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2H4a1 1 0 0 1-1-1Zm18 0h-2a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h1a1 1 0 0 0 1-1Z";
 const PALETTE: &str = "M12 3a9 9 0 1 0 0 18h1.3a1.7 1.7 0 0 0 1-3.1 1.5 1.5 0 0 1 .9-2.7H18c2 0 3-1.7 3-4a9 9 0 0 0-9-8ZM7 12h.01M9 7.5h.01m5-.5h.01m3.5 4h.01";
 
 fn page(
@@ -319,6 +364,7 @@ fn page_with_search(
                     {search}
                     <div data-app-view="">{content}</div>
                     <p class="app-navigation-status ak-visually-hidden" role="status" data-navigation-status=""></p>
+                    <p class="app-navigation-status ak-visually-hidden" role="status" data-annotation-status=""></p>
                     <player::Player />
                 </ThemeScope>
             </body>
@@ -409,15 +455,25 @@ fn watch_state(phase: &str) -> (&'static str, Tone, &'static str) {
 }
 
 #[component]
-fn EditFields(watch: Watch, in_dialog: bool) -> impl IntoView {
+fn EditFields(watch: Watch, in_dialog: bool, #[prop(optional)] detail: bool) -> impl IntoView {
     let id = watch.id;
     let form_id = format!("edit-fields-{id}");
     view! {
         <form id=form_id.clone() class="ak-stack" method="post" action=format!("/edit/{id}") aria-label="Edit watch">
+            <input type="hidden" name="return_to" value=if detail { "detail" } else { "list" } />
             <WatchFields url=watch.url label=watch.label hint_id=format!("watch-link-{id}") autofocus=in_dialog />
             <WatchInterval minutes=watch.interval_minutes />
             <Checkbox name="enabled" label="Enabled" checked=watch.enabled />
         </form>
+        <div class="edit-scan">
+            <p>{if watch.enabled { "Queue a scan using this watch’s saved settings." } else {
+                "Refresh this catalog once while keeping the watch paused."
+            }}</p>
+            <form method="post" action=format!("/watches/{id}/rescan") aria-label="Rescan watch">
+                <input type="hidden" name="return_to" value=if detail { "detail" } else { "list" } />
+                <Button kind=ButtonType::Submit variant=ButtonVariant::Outline icon=icon(RESCAN)>"Rescan now"</Button>
+            </form>
+        </div>
         <div class="edit-actions">
             <form method="post" action=format!("/remove/{id}")>
                 <Button kind=ButtonType::Submit variant=ButtonVariant::Danger icon=icon(REMOVE)>"Remove watch"</Button>
@@ -428,11 +484,35 @@ fn EditFields(watch: Watch, in_dialog: bool) -> impl IntoView {
                         <Button kind=ButtonType::Submit variant=ButtonVariant::Ghost icon=icon(CLOSE)>"Cancel"</Button>
                     </form> }.into_any()
                 } else {
-                    view! { <Link href="/watches".to_owned()>"Cancel"</Link> }.into_any()
+                    view! { <Link href=watch_destination(Some(id), detail.then_some("detail"))>"Cancel"</Link> }.into_any()
                 }}
                 <Button kind=ButtonType::Submit attr:form=form_id icon=icon(SAVE)>"Save changes"</Button>
             </div>
         </div>
+    }
+}
+
+#[component]
+fn EditTrigger(id: i64, name: String, #[prop(optional)] detail: bool) -> impl IntoView {
+    view! {
+        <form method="get" action=format!("/edit/{id}") data-edit-watch=format!("edit-watch-{id}")>
+            {detail.then(|| view! { <input type="hidden" name="return_to" value="detail" /> })}
+            <Button kind=ButtonType::Submit variant=ButtonVariant::Outline icon=icon(EDIT)
+                class=if detail { "watch-edit-button" } else { "" }
+                accessible_label=format!("Edit {name}")>"Edit"</Button>
+        </form>
+    }
+}
+
+#[component]
+fn EditDialog(watch: Watch, #[prop(optional)] detail: bool) -> impl IntoView {
+    let id = watch.id;
+    let heading = format!("edit-heading-{id}");
+    view! {
+        <dialog class="edit-dialog" id=format!("edit-watch-{id}") aria-labelledby=heading.clone()>
+            <h1 id=heading.clone()>"Edit watch"</h1>
+            <EditFields watch=watch in_dialog=true detail=detail />
+        </dialog>
     }
 }
 
@@ -449,11 +529,11 @@ fn watch_counts(watch: &Watch) -> String {
 fn WatchCard(watch: Watch) -> impl IntoView {
     let id = watch.id;
     let name = watch_name(&watch);
+    let name_for_edit = name.clone();
     let counts = watch_counts(&watch);
     let interval = watch_interval(watch.interval_minutes);
     let alias = (!watch.label.is_empty() && watch.label != name).then(|| watch.label.clone());
     let alias_hidden = alias.is_none();
-    let edit_label = format!("Edit {name}");
     let (status, tone, _) = watch_state(&watch.phase);
     let is_error = watch.phase == "error";
     let error = if is_error {
@@ -463,9 +543,6 @@ fn WatchCard(watch: Watch) -> impl IntoView {
     };
     let source = Source::parse(&watch.url).ok();
     let kind = watch_kind(source.as_ref());
-    let dialog_id = format!("edit-watch-{id}");
-    let heading_id = format!("edit-heading-{id}");
-    let labelled_by = heading_id.clone();
     view! {
         <article class="watch-row" data-watch-id=id.to_string()>
             <div class="watch-description">
@@ -481,17 +558,11 @@ fn WatchCard(watch: Watch) -> impl IntoView {
             <div class="watch-status" data-watch-status="" aria-live="polite">
                 <Badge tone=tone>{status}</Badge>
             </div>
-            <form method="get" action=format!("/edit/{id}") data-edit-watch=dialog_id.clone()>
-                <Button kind=ButtonType::Submit variant=ButtonVariant::Outline icon=icon(EDIT)
-                    accessible_label=edit_label>"Edit"</Button>
-            </form>
+            <EditTrigger id=id name=name_for_edit />
             <div class="watch-error" data-watch-error="" hidden=!is_error>
                 <Notice tone=Tone::Danger>{error}</Notice>
             </div>
-            <dialog class="edit-dialog" id=dialog_id aria-labelledby=labelled_by>
-                <h1 id=heading_id>"Edit watch"</h1>
-                <EditFields watch=watch in_dialog=true />
-            </dialog>
+            <EditDialog watch=watch />
         </article>
     }
 }
@@ -605,14 +676,25 @@ async fn dashboard(
     })
 }
 
-async fn edit_page(State(app): State<App>, Path(id): Path<i64>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct WatchReturn {
+    return_to: Option<String>,
+}
+
+async fn edit_page(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+    Query(target): Query<WatchReturn>,
+    headers: HeaderMap,
+) -> Response {
+    let detail = target.return_to.as_deref() == Some("detail");
     let theme = theme(&headers);
     let (watch, sidebar) = tokio::join!(app.store.watch(id), sidebar_watches(&app.store));
     match watch {
         Ok(Some(watch)) => Owner::new().with(|| page(theme, "Edit watch", NavPage::Watch(id), sidebar.as_deref(), view! {
             <main class="app-main">
                 <header class="page-heading"><h1>"Edit watch"</h1></header>
-                <Section flush=true class="edit-page"><EditFields watch=watch in_dialog=false /></Section>
+                <Section flush=true class="edit-page"><EditFields watch=watch in_dialog=false detail=detail /></Section>
             </main>
         }).into_response()),
         Ok(None) => message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
@@ -629,6 +711,9 @@ fn settings_page(
     let nav = vec![
         NavItem::new("downloads", "Downloads", "/settings/downloads")
             .with_icon(|| icon(DOWNLOAD).run()),
+        NavItem::new("account", "Account", "/settings/account").with_icon(|| icon(ACCOUNT).run()),
+        NavItem::new("navidrome", "Navidrome", "/settings/navidrome")
+            .with_icon(|| icon(HEADPHONES).run()),
         NavItem::new("appearance", "Appearance", "/settings/appearance")
             .with_icon(|| icon(PALETTE).run()),
     ];
@@ -902,7 +987,31 @@ async fn save_watch(
     {
         Ok(true) => {
             app.wake.notify_one();
-            Redirect::to("/watches").into_response()
+            Redirect::to(&watch_destination(id, watch.return_to.as_deref())).into_response()
+        }
+        Ok(false) => message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
+        Err(error) => internal_error(error, theme),
+    }
+}
+
+fn watch_destination(id: Option<i64>, target: Option<&str>) -> String {
+    match id {
+        Some(id) if target == Some("detail") => format!("/watches/{id}"),
+        _ => "/watches".into(),
+    }
+}
+
+async fn rescan_watch(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(target): Form<WatchReturn>,
+) -> Response {
+    let theme = theme(&headers);
+    match app.store.rescan(id).await {
+        Ok(true) => {
+            app.wake.notify_one();
+            Redirect::to(&watch_destination(Some(id), target.return_to.as_deref())).into_response()
         }
         Ok(false) => message(StatusCode::NOT_FOUND, theme, "This watch no longer exists."),
         Err(error) => internal_error(error, theme),

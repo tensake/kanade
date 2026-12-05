@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use aikyatchi::{EmptyState, Link};
+use aikyatchi::{EmptyState, Link, SearchInput, SearchOptions};
 use axum::{
     extract::{Query, State},
     http::HeaderMap,
@@ -11,38 +11,21 @@ use leptos::prelude::*;
 use crate::worker::{playback::artwork_url, usage::LibrarySong};
 
 use super::player::{SONGS_PER_PAGE, SongQuery, TrackCover, song_credit, song_row};
-use super::{App, NavPage, REMOVE, icon, internal_error, page_with_search, sidebar_watches, theme};
-
-const MAGNIFY: &str = "M21 21l-4.4-4.4M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z";
-const HISTORY: &str = "M3 12a9 9 0 1 1 2.6 6.4M3 6v6h6m3-5v5l3 2";
+use super::{App, NavPage, internal_error, page_with_search, sidebar_watches, theme};
 
 pub(super) fn form(query: String) -> impl IntoView {
     view! {
         <div class="app-search-bar">
-            <form class="global-search" method="get" action="/search" role="search"
-                aria-label="Library search" data-global-search="">
-                <div class="global-search-field">
-                    <label for="global-search-query" class="ak-visually-hidden">"Search songs, albums and artists"</label>
-                    <button type="submit" aria-label="Search">{icon(MAGNIFY).run()}</button>
-                    <input id="global-search-query" name="q" type="search" value=query maxlength="120"
-                        autocomplete="off" spellcheck="false" enterkeyhint="search"
-                        placeholder="Search songs, albums and artists" required />
-                </div>
-                <div class="search-history" data-search-history="" inert=true>
-                    <div class="search-history-content">
-                        <p id="search-history-title">"Recent searches"</p>
-                        <ul role="list" aria-labelledby="search-history-title"></ul>
-                    </div>
-                    <template data-search-history-item="">
-                        <li>
-                            <button class="search-history-query" type="button">
-                                {icon(HISTORY).run()}<span></span>
-                            </button>
-                            <button class="search-history-remove" type="button">{icon(REMOVE).run()}</button>
-                        </li>
-                    </template>
-                </div>
-            </form>
+            <search>
+                <SearchInput id="global-search-query" label="Search songs, albums and artists"
+                    action="/search" class="global-search" value=Signal::stored(query)
+                    options=SearchOptions {
+                        placeholder: "Search songs, albums and artists".into(),
+                        storage_key: "librarian.recent-searches".into(),
+                        backdrop_filter: Some("blur(18px)".into()),
+                        ..Default::default()
+                    } />
+            </search>
         </div>
     }
 }
@@ -99,10 +82,11 @@ pub(super) async fn results(
         "Add music to your library to search for tracks."
     };
 
+    let navidrome = super::navidrome::page_catalog(&app, &headers).await;
     Owner::new().with(|| {
         let heading = if query_text.is_empty() { "Search".to_owned() } else { format!("Results for “{query_text}”") };
         let show_tracks = !remaining.is_empty();
-        let rows = remaining.into_iter().map(song_row).collect_view();
+        let rows = remaining.into_iter().map(|song| song_row(song, &navidrome)).collect_view();
         page_with_search(theme, "Search", NavPage::Library, watches.as_deref(), &query_text, view! {
             <main class="app-main search-results">
                 <h1>{heading}</h1>
@@ -111,7 +95,7 @@ pub(super) async fn results(
                 } else {
                     view! {
                         <div data-player-queue="">
-                            {featured.map(|song| featured_match(song, prominent, fallback))}
+                            {featured.map(|song| featured_match(song, prominent, fallback, &navidrome))}
                             {show_tracks.then(|| view! {
                                 <section class="search-matches" aria-labelledby="search-matches-title">
                                     <h2 id="search-matches-title">"Tracks"</h2>
@@ -136,10 +120,18 @@ fn featured_match(
     song: Arc<LibrarySong>,
     more: Vec<Arc<LibrarySong>>,
     fallback: bool,
-) -> impl IntoView {
+    navidrome: &crate::navidrome::Catalog,
+) -> impl IntoView + use<> {
     let has_more = !more.is_empty();
-    let rows = more.into_iter().map(song_row).collect_view();
+    let rows = more
+        .into_iter()
+        .map(|song| song_row(song, navidrome))
+        .collect_view();
     let credit = song_credit(&song);
+    let annotations = super::navidrome::song_annotations(
+        Some(&song.url),
+        navidrome.song_for_url(&song.url, &song.title, &song.artist, &song.album),
+    );
     view! {
         <section class="search-feature" aria-labelledby="search-feature-title">
             <h2 id="search-feature-title">{if fallback { "Closest track" } else { "Top match" }}</h2>
@@ -154,6 +146,7 @@ fn featured_match(
                         <h3>{song.title.clone()}</h3>
                         <p>{if credit.is_empty() { "Song".to_owned() } else { format!("Song · {credit}") }}</p>
                     </div>
+                    {annotations}
                 </div>
                 {has_more.then(|| view! {
                     <ul class="library-song-list search-feature-matches" role="list" aria-label="More tracks">{rows}</ul>

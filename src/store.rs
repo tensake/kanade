@@ -1,8 +1,11 @@
+mod auth;
 mod doctor;
 mod metrics;
+mod navidrome;
 mod tracks;
 mod usage;
 
+pub(crate) use auth::SESSION_SECONDS;
 pub(crate) use doctor::SidecarRetries;
 pub(crate) use tracks::{AUTOMATIC_DOWNLOADING, AUTOMATIC_QUEUED, DownloadTrack, WatchTrack};
 pub(crate) use usage::StorageTotals;
@@ -132,6 +135,34 @@ impl Store {
                 .await?;
             original.close().await?;
             staged.persist_noclobber(&db_path)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::{
+                fs::OpenOptions,
+                os::unix::fs::{OpenOptionsExt, PermissionsExt},
+            };
+
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .open(&db_path)?;
+            for path in [
+                &db_path,
+                &data.join("audio-audit.sqlite3-wal"),
+                &data.join("audio-audit.sqlite3-shm"),
+            ] {
+                match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("Restrict access to {}", path.display()));
+                    }
+                }
+            }
         }
         let db = Connection::open(db_path).await?;
         let legacy = data.join("entries.json");
@@ -310,6 +341,32 @@ impl Store {
                 )?;
                 tx.pragma_update(None, "user_version", 15)?;
             }
+            if version < 16 {
+                tx.execute_batch(
+                    "CREATE TABLE account (
+                        id INTEGER PRIMARY KEY CHECK(id=1),
+                        username TEXT NOT NULL,
+                        password_hash TEXT NOT NULL
+                     );
+                     CREATE TABLE account_sessions (
+                        token BLOB PRIMARY KEY,
+                        expires_at INTEGER NOT NULL,
+                        recovery INTEGER NOT NULL
+                     );
+                     CREATE TABLE navidrome_settings (
+                        id INTEGER PRIMARY KEY CHECK(id=1),
+                        url TEXT NOT NULL,
+                        username TEXT NOT NULL,
+                        password TEXT NOT NULL,
+                        path_prefix TEXT NOT NULL,
+                        report_playback INTEGER NOT NULL
+                     );
+                     ALTER TABLE watches ADD COLUMN manual_scan INTEGER NOT NULL DEFAULT 0;"
+                )?;
+                tx.pragma_update(None, "user_version", 16)?;
+            }
+            tx.execute("DELETE FROM account_sessions WHERE recovery=1 OR expires_at<=unixepoch()", [])?;
+            tx.execute("UPDATE watches SET manual_scan=1 WHERE manual_scan>1", [])?;
             tx.commit()?;
             Ok(())
         })
@@ -451,7 +508,7 @@ impl Store {
                      total_albums=CASE WHEN url=?1 THEN total_albums END,
                      last_played=CASE WHEN url=?1 THEN last_played ELSE 0 END,
                      label=?, url=?, enabled=?, status=?, phase=?,
-                     revision=revision+1, next_scan=0, interval_minutes=coalesce(?,interval_minutes) WHERE id=?",
+                     revision=revision+1, manual_scan=manual_scan&1, next_scan=0, interval_minutes=coalesce(?,interval_minutes) WHERE id=?",
                     params![url, label, url, enabled, status, phase, interval_minutes, id],
                     )?;
                     tx.commit()?;
@@ -474,6 +531,21 @@ impl Store {
         Ok(changed > 0)
     }
 
+    pub async fn rescan(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .0
+            .call(move |db| {
+                db.execute(
+                    "UPDATE watches SET manual_scan=manual_scan|1,
+                status=CASE WHEN phase='running' THEN status ELSE 'Rescan queued' END
+             WHERE id=?",
+                    [id],
+                )
+            })
+            .await?
+            != 0)
+    }
+
     pub async fn claim(&self) -> Result<Option<Watch>> {
         Ok(self
             .0
@@ -482,11 +554,11 @@ impl Store {
                 let watch = tx
                     .query_row(
                         &format!(
-                            "SELECT {COLUMNS}, baseline, (enabled=0 OR next_scan > ?1) FROM watches
-                          WHERE (enabled=1 AND phase <> 'running'
+                            "SELECT {COLUMNS}, baseline, (enabled=0 OR (manual_scan=0 AND next_scan > ?1)) FROM watches
+                          WHERE (manual_scan=1 AND phase <> 'running') OR (enabled=1 AND phase <> 'running'
                             AND (next_scan <= ?1 OR (phase='complete' AND (total_songs IS NULL OR catalog_ready=0))))
                             OR (enabled=0 AND phase='paused' AND catalog_ready=0 AND next_scan <= ?1)
-                          ORDER BY next_scan, id LIMIT 1"
+                          ORDER BY (manual_scan=1) DESC, next_scan, id LIMIT 1"
                         ),
                         [now()],
                         row,
@@ -494,7 +566,8 @@ impl Store {
                     .optional()?;
                 if let Some(watch) = &watch {
                     tx.execute(
-                        "UPDATE watches SET phase='running', status='Scanning…' WHERE id=?",
+                        "UPDATE watches SET phase='running', status='Scanning…',
+                            manual_scan=CASE WHEN manual_scan=1 THEN 2 ELSE 0 END WHERE id=?",
                         [watch.id],
                     )?;
                 }
@@ -521,7 +594,8 @@ impl Store {
                     params![watch.id, AUTOMATIC_QUEUED, AUTOMATIC_DOWNLOADING],
                 )?;
                 tx.execute(
-                    "UPDATE watches SET status=?, phase=?, next_scan=CASE WHEN ? THEN next_scan
+                    "UPDATE watches SET status=CASE WHEN (manual_scan&1)=1 THEN 'Rescan queued' ELSE ? END,
+                            phase=?, manual_scan=manual_scan&1, next_scan=CASE WHEN ? THEN next_scan
                             WHEN ? THEN unixepoch()+interval_minutes*60
                             ELSE unixepoch()+min(interval_minutes*60,900) END,
                         source_name=coalesce(?, source_name), baseline=coalesce(?, baseline),
@@ -564,6 +638,11 @@ mod tests {
                  ALTER TABLE watches DROP COLUMN last_played;
                  DROP TABLE doctor_sidecar_retries;
                  DROP TABLE library_storage_history;
+                 DROP TABLE artist_metrics;
+                 DROP TABLE account;
+                 DROP TABLE account_sessions;
+                 DROP TABLE navidrome_settings;
+                 ALTER TABLE watches DROP COLUMN manual_scan;
                  INSERT INTO watches(id,label,url,enabled,status,phase,catalog_ready,next_scan)
                  VALUES
                      (1,'Old artist','https://music.youtube.com/@Chenomio',1,'Ready','complete',1,9999999999),
@@ -589,6 +668,51 @@ mod tests {
         assert!(active.count_only);
         assert!(reopened.claim().await?.is_none());
         assert_eq!(reopened.tracks(1, true).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rescans_paused_watches_and_preserves_requests_made_during_a_scan() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let store = Store::open(data.path()).await?;
+        let result = || ScanResult {
+            status: "Done".into(),
+            success: true,
+            source_name: None,
+            artwork: None,
+            baseline: None,
+            counts: Some((0, 0)),
+        };
+        store
+            .save(
+                None,
+                "Paused".into(),
+                "https://music.youtube.com/@Example".into(),
+                false,
+                false,
+                None,
+            )
+            .await?;
+        let initial = store.claim().await?.context("initial catalog scan")?;
+        store.catalog_complete(&initial, Default::default()).await?;
+        store.finish(initial, result()).await?;
+        assert!(store.claim().await?.is_none());
+
+        assert!(store.rescan(1).await?);
+        let first = store.claim().await?.context("manual catalog rescan")?;
+        assert!(!first.enabled && first.count_only);
+        assert!(store.rescan(1).await?);
+        assert!(store.claim().await?.is_none());
+        store.finish(first, result()).await?;
+
+        let second = store.claim().await?.context("queued follow-up")?;
+        assert!(!second.enabled && second.count_only);
+        store.finish(second, result()).await?;
+        assert_eq!(
+            store.watch(1).await?.context("paused watch")?.phase,
+            "paused"
+        );
+        assert!(store.claim().await?.is_none());
         Ok(())
     }
 

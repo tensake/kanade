@@ -1,90 +1,9 @@
-const pagePath = /^(?:\/|\/library\/songs|\/search|\/doctor|\/direct-download|\/watches(?:\/\d+)?|\/settings(?:\/(?:downloads|appearance))?|\/appearance|\/edit\/\d+)$/;
-
-function enableSearchHistory(form) {
-    const input = form.elements.q;
-    const history = form.querySelector("[data-search-history]");
-    const list = history.querySelector("ul");
-    const item = history.querySelector("template");
-    const storageKey = "librarian.recent-searches";
-    const limit = 7;
-    let recent = [];
-
-    try {
-        const saved = JSON.parse(localStorage.getItem(storageKey));
-        if (Array.isArray(saved)) {
-            recent = saved.filter(query => typeof query === "string" && query.trim() && query.length <= input.maxLength).slice(0, limit);
-        }
-    } catch {}
-
-    function save(queries) {
-        recent = queries;
-        try { localStorage.setItem(storageKey, JSON.stringify(queries)); } catch {}
-    }
-
-    function open() {
-        list.replaceChildren(...recent.map(query => {
-            const row = item.content.cloneNode(true);
-            const choose = row.querySelector(".search-history-query");
-            const remove = row.querySelector(".search-history-remove");
-            choose.querySelector("span").textContent = query;
-            choose.addEventListener("click", () => {
-                input.value = query;
-                form.requestSubmit();
-            });
-            remove.setAttribute("aria-label", `Remove search for ${query}`);
-            remove.addEventListener("click", () => {
-                save(recent.filter(entry => entry !== query));
-                if (document.activeElement === input) open();
-                else input.focus();
-            });
-            return row;
-        }));
-        const expanded = recent.length > 0;
-        history.inert = !expanded;
-        form.toggleAttribute("data-search-open", expanded);
-    }
-
-    function close() {
-        history.inert = true;
-        form.removeAttribute("data-search-open");
-    }
-
-    input.addEventListener("focus", open);
-    input.addEventListener("click", open);
-    input.addEventListener("input", () => {
-        if (input.value) close();
-        else open();
-    });
-    form.addEventListener("focusout", event => {
-        if (!form.contains(event.relatedTarget)) close();
-    });
-    document.addEventListener("pointerdown", event => {
-        if (!form.contains(event.target)) close();
-    });
-    form.addEventListener("keydown", event => {
-        if (event.key !== "Escape" || event.isComposing || history.inert) return;
-        event.preventDefault();
-        input.focus();
-        close();
-    });
-    form.addEventListener("submit", event => {
-        const query = input.value.trim();
-        if (!query) {
-            event.preventDefault();
-            input.focus();
-            return;
-        }
-        input.value = query;
-        save([query, ...recent.filter(entry => entry.toLowerCase() !== query.toLowerCase())].slice(0, limit));
-        close();
-    });
-}
+const pagePath = /^(?:\/|\/library\/songs|\/search|\/doctor|\/direct-download|\/watches(?:\/\d+)?|\/settings(?:\/(?:downloads|appearance|account|navidrome))?|\/appearance|\/edit\/\d+)$/;
 
 export function enableNavigation(mountPage) {
     const app = document.querySelector(".app");
     const outlet = app.querySelector("[data-app-view]");
-    const search = app.querySelector("[data-global-search]");
-    enableSearchHistory(search);
+    const search = app.querySelector("#global-search-query").form;
     const status = app.querySelector("[data-navigation-status]");
     const sidebar = app.querySelector("[data-app-sidebar]");
     const toggle = sidebar.querySelector("[data-sidebar-toggle]");
@@ -130,6 +49,10 @@ export function enableNavigation(mountPage) {
             if (link.getAttribute("href") === currentLink?.getAttribute("href")) link.setAttribute("aria-current", "page");
             else link.removeAttribute("aria-current");
         }
+
+        const account = sidebar.querySelector(".app-account-name");
+        const nextName = nextSidebar.querySelector(".app-account-name")?.textContent;
+        if (account && nextName != null && account.textContent !== nextName) account.textContent = nextName;
 
         const nextWatches = nextSidebar.querySelector("[data-app-watches][data-watches-loaded]");
         if (!nextWatches) {
@@ -197,6 +120,14 @@ export function enableNavigation(mountPage) {
                 signal: AbortSignal.any([controller.signal, AbortSignal.timeout(url.pathname === "/direct-download/preview" ? 200000 : 30000)]),
             });
             const target = new URL(response.url);
+            if (target.origin === location.origin && target.pathname === "/login") {
+                location.assign(target);
+                return;
+            }
+            if (response.status === 401) {
+                location.assign(`/login?${new URLSearchParams({ next: location.pathname + location.search })}`);
+                return;
+            }
             if (target.origin !== location.origin || !response.headers.get("Content-Type")?.startsWith("text/html")) {
                 throw new Error("Expected a Librarian page");
             }
@@ -207,7 +138,7 @@ export function enableNavigation(mountPage) {
             if (request !== controller) return;
             if (!nextView || !nextSidebar) throw new Error("Missing Librarian page content");
             if (!refresh || !sidebar.contains(document.activeElement)) updateSidebar(nextSidebar);
-            if (!refresh) search.elements.q.value = doc.querySelector("[data-global-search] input").value;
+            if (!refresh) search.elements.q.value = doc.querySelector("#global-search-query").value;
             outlet.replaceChildren(...nextView.childNodes);
             document.title = doc.title;
             app.dataset.akTheme = doc.querySelector(".app").dataset.akTheme;
@@ -269,7 +200,7 @@ export function enableNavigation(mountPage) {
     window.addEventListener("submit", event => {
         if (event.defaultPrevented) return;
         const form = event.target;
-        if (!outlet.contains(form) && form !== search) return;
+        if (form.matches("[data-native-submit]") || (!outlet.contains(form) && form !== search)) return;
         const button = event.submitter;
         const method = (button?.getAttribute("formmethod") || form.method).toUpperCase();
         const target = button?.getAttribute("formtarget") || form.target;

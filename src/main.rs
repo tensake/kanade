@@ -3,6 +3,7 @@
 
 mod catalog;
 mod cookies;
+mod navidrome;
 mod settings;
 mod store;
 mod web;
@@ -16,6 +17,13 @@ use web::App;
 
 fn setting(key: &str, default: &str) -> String {
     env::var(key).unwrap_or_else(|_| default.into())
+}
+
+fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("Read system randomness: {error}"))?;
+    Ok(bytes)
 }
 
 #[tokio::main]
@@ -45,6 +53,8 @@ async fn main() -> Result<()> {
     let watch_activity = worker::activity::WatchActivity::default();
     let usage = worker::usage::LibraryUsage::new(library.root.clone());
     let app = App {
+        auth: web::Auth::new()?,
+        navidrome: navidrome::Navidrome::new(&store).await?,
         store: store.clone(),
         wake: wake.clone(),
         music_root: library.root.clone(),
