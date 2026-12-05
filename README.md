@@ -4,7 +4,7 @@ Watch YouTube Music artists and official albums, then download missing tracks to
 
 ## Run
 
-### Raspberry Pi with a 64-bit operating system
+### Docker on Linux x64 or ARM64
 
 Download `compose.release.yaml` from the [latest GitHub release](https://github.com/tensake/audio-audit/releases/latest). In the same directory, set `MUSIC_HOST_DIR` to your existing music library and `RECOVERY_MODE_ADMIN_PASSWORD` to a temporary password in `.env`. The image uses a private registry package. Use a GitHub personal access token (classic) with `read:packages` and access to the package.
 
@@ -14,7 +14,29 @@ docker compose -f compose.release.yaml pull
 docker compose -f compose.release.yaml up -d
 ```
 
-Enter the token at the Docker password prompt. Open `http://localhost:8080` on the Pi or use your reverse proxy. For an existing deployment, run Compose from the same project directory or use the same project name to retain the `watcher-data` volume. To pin a version, set `AUDIO_AUDIT_IMAGE` in `.env` to the full image tag shown in its GitHub release notes.
+Enter the token at the Docker password prompt. Docker selects the image for your host, including Raspberry Pi models running a 64-bit OS. Open `http://localhost:8080` on the host or use your reverse proxy. For an existing deployment, run Compose from the same project directory or use the same project name to retain the `watcher-data` volume. To pin a version, set `AUDIO_AUDIT_IMAGE` in `.env` to the full image tag shown in its GitHub release notes.
+
+### Standalone Linux or Windows executable
+
+Choose the x64 or ARM64 archive for your OS from the [latest GitHub release](https://github.com/tensake/audio-audit/releases/latest). The Linux binary uses glibc 2.35 or newer and OpenSSL 3. Put `ffmpeg`, `ffprobe`, `yt-dlp`, and `node` on `PATH` for download and library tools. In the extracted directory, set `RECOVERY_MODE_ADMIN_PASSWORD` in `.env` for your first sign-in.
+
+On Linux, run from the extracted directory. Point `MUSIC_DIR` to your existing music library if you have one.
+
+```sh
+export DATA_DIR="$PWD/data" MUSIC_DIR="$PWD/music" LISTEN_ADDR=127.0.0.1:8080
+./audio-audit
+```
+
+On Windows, run from PowerShell in the extracted directory.
+
+```powershell
+$env:DATA_DIR = Join-Path $PWD 'data'
+$env:MUSIC_DIR = Join-Path $PWD 'music'
+$env:LISTEN_ADDR = '127.0.0.1:8080'
+.\audio-audit.exe
+```
+
+Open `http://localhost:8080` in your browser.
 
 ### Build from source
 
