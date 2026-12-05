@@ -1,0 +1,22 @@
+services:
+  audio-audit:
+    image: ${AUDIO_AUDIT_IMAGE:-ghcr.io/tensake/audio-audit:latest}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ${MUSIC_HOST_DIR:-./music}:/music
+      - watcher-data:/data
+    environment:
+      MUSIC_LAYOUT: "{artist}/{album}/{song}"
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
+      RECOVERY_MODE_ADMIN_PASSWORD: ${RECOVERY_MODE_ADMIN_PASSWORD:-}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+
+volumes:
+  watcher-data:

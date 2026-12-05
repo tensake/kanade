@@ -4,6 +4,20 @@ Watch YouTube Music artists and official albums, then download missing tracks to
 
 ## Run
 
+### Raspberry Pi with a 64-bit operating system
+
+Download `compose.release.yaml` from the [latest GitHub release](https://github.com/tensake/audio-audit/releases/latest). In the same directory, set `MUSIC_HOST_DIR` to your existing music library and `RECOVERY_MODE_ADMIN_PASSWORD` to a temporary password in `.env`. The image uses a private registry package. Use a GitHub personal access token (classic) with `read:packages` and access to the package.
+
+```sh
+docker login ghcr.io -u YOUR_GITHUB_USERNAME
+docker compose -f compose.release.yaml pull
+docker compose -f compose.release.yaml up -d
+```
+
+Enter the token at the Docker password prompt. Open `http://localhost:8080` on the Pi or use your reverse proxy. For an existing deployment, run Compose from the same project directory or use the same project name to retain the `watcher-data` volume. Set `AUDIO_AUDIT_IMAGE=ghcr.io/tensake/audio-audit:v0.4.0` in `.env` to pin this version.
+
+### Build from source
+
 Docker Compose needs GitHub access to the [Aikyatchi crate](https://github.com/kouzan-org/aikyatchi). With an authenticated GitHub CLI:
 
 ```sh
