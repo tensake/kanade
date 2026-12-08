@@ -488,7 +488,8 @@ impl Store {
                     let rescheduled = tx.execute(
                         "UPDATE watches SET label=?1,
                             next_scan=CASE
-                                WHEN (phase='complete' AND next_scan>0) OR (phase='running' AND next_scan>unixepoch())
+                                WHEN (phase IN ('complete', 'error') AND next_scan>0)
+                                    OR (phase='running' AND next_scan>unixepoch())
                                 THEN max(0,next_scan+60*(?2-interval_minutes))
                                 ELSE next_scan END,
                             interval_minutes=?2
@@ -598,8 +599,7 @@ impl Store {
                 tx.execute(
                     "UPDATE watches SET status=CASE WHEN (manual_scan&1)=1 THEN 'Rescan queued' ELSE ? END,
                             phase=?, manual_scan=manual_scan&1, next_scan=CASE WHEN ? THEN next_scan
-                            WHEN ? THEN unixepoch()+interval_minutes*60
-                            ELSE unixepoch()+min(interval_minutes*60,900) END,
+                            ELSE unixepoch()+interval_minutes*60 END,
                         source_name=coalesce(?, source_name), baseline=coalesce(?, baseline),
                         artwork=coalesce(?, artwork),
                         total_songs=coalesce(?, total_songs), total_albums=coalesce(?, total_albums)
@@ -608,7 +608,6 @@ impl Store {
                         result.status,
                         phase,
                         watch.enabled && watch.count_only,
-                        result.success,
                         result.source_name,
                         result.baseline,
                         result.artwork,
@@ -824,6 +823,79 @@ mod tests {
         assert_eq!(watch.interval_minutes, 180);
         assert_eq!(watch.phase, "complete");
         assert!(store.claim().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_scans_respect_the_configured_interval() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let store = Store::open(data.path()).await?;
+        let url = "https://music.youtube.com/@Example";
+        let interval_minutes = 300 * 60;
+        store
+            .save(
+                None,
+                "Artist".into(),
+                url.into(),
+                true,
+                false,
+                Some(interval_minutes),
+            )
+            .await?;
+        let watch = store.claim().await?.context("initial scan")?;
+        let start = now();
+        let status = "One track requires age verification";
+        store
+            .finish(
+                watch,
+                ScanResult {
+                    status: status.into(),
+                    success: false,
+                    source_name: None,
+                    artwork: None,
+                    baseline: None,
+                    counts: Some((161, 12)),
+                },
+            )
+            .await?;
+
+        let watch = store.watch(1).await?.context("saved watch")?;
+        assert_eq!(watch.phase, "error");
+        assert_eq!(watch.status, status);
+        let scheduled: i64 = store
+            .0
+            .call(|db| {
+                db.query_row("SELECT next_scan FROM watches WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await?;
+        let interval_seconds = i64::from(interval_minutes) * 60;
+        assert!((start + interval_seconds..=now() + interval_seconds).contains(&scheduled));
+
+        store
+            .save(
+                Some(1),
+                "Artist".into(),
+                url.into(),
+                true,
+                false,
+                Some(interval_minutes + 60),
+            )
+            .await?;
+        let rescheduled: i64 = store
+            .0
+            .call(|db| {
+                db.query_row("SELECT next_scan FROM watches WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await?;
+        assert_eq!(rescheduled, scheduled + 3600);
+        assert!(store.claim().await?.is_none());
+
+        assert!(store.rescan(1).await?);
+        assert!(!store.claim().await?.context("manual scan")?.count_only);
         Ok(())
     }
 
