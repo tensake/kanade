@@ -41,6 +41,11 @@ struct CachedTags {
 }
 
 pub struct LibrarySong {
+    pub duration: u64,
+    pub recording_id: String,
+    pub artist_id: String,
+    pub isrc: String,
+    pub genre: String,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -70,6 +75,11 @@ impl LibrarySong {
             .unwrap_or_default();
         let search_credits = format!("{artist}\0{album}").to_lowercase();
         Some(Self {
+            recording_id: metadata.map(|s| s.recording_id.clone()).unwrap_or_default(),
+            artist_id: metadata.map(|s| s.artist_id.clone()).unwrap_or_default(),
+            isrc: metadata.map(|s| s.isrc.clone()).unwrap_or_default(),
+            genre: metadata.map(|s| s.genre.clone()).unwrap_or_default(),
+            duration: metadata.and_then(|s| s.duration).unwrap_or_default(),
             sort_title: title.to_lowercase(),
             title,
             artist,
@@ -301,7 +311,7 @@ fn scan(
             {
                 return Ok(cached);
             }
-            let song = Song::read_with_stamp(path.to_owned(), stamp, false, false)?;
+            let song = Song::read_with_stamp(path.to_owned(), stamp, false, true)?;
             let display =
                 LibrarySong::new(root, path, Some(&song)).context("Build library song")?;
             Ok(CachedTags {

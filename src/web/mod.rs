@@ -1,6 +1,7 @@
 mod auth;
 mod cookies;
 mod direct;
+mod discover;
 mod doctor;
 mod library;
 mod navidrome;
@@ -41,6 +42,8 @@ use crate::{
 
 #[derive(Clone)]
 pub struct App {
+    pub providers: crate::recommendations::providers::Providers,
+    pub rec_wake: Arc<Notify>,
     pub auth: Auth,
     pub navidrome: crate::navidrome::Navidrome,
     pub store: Store,
@@ -140,6 +143,19 @@ pub fn router(state: App) -> Router {
         .route("/library/overview", get(library::overview))
         .route("/library/usage/history", get(usage::history))
         .route("/library/songs", get(player::songs))
+        .route("/discover", get(discover::discover))
+        .route("/discover/artwork", get(discover::artwork))
+        .route("/discover/{key}/generate", post(discover::regenerate))
+        .route(
+            "/discover/{key}/{generation}/{position}",
+            post(discover::feedback),
+        )
+        .route("/discover/artists/{key}", get(discover::artist))
+        .route(
+            "/settings/recommendations",
+            get(discover::settings).post(discover::save),
+        )
+        .route("/library/audio/{token}/listen", post(discover::listened))
         .route("/search", get(search::results))
         .route("/library/audio/{token}", get(player::audio))
         .route("/library/audio/{token}/played", post(player::played))
@@ -175,6 +191,7 @@ pub fn router(state: App) -> Router {
         .route("/watches/sidebar", get(sidebar::watches_fragment))
         .route("/watch-status", get(watch_status))
         .route("/watches/{id}", get(watch::detail))
+        .route("/watches/{id}/related", get(discover::watch_artists))
         .route("/watches/{id}/artist-metrics", get(watch::artist_metrics))
         .route("/watches/{id}/tracks", get(watch::statuses))
         .route("/watches/{id}/tracks/download", post(watch::download_all))
@@ -263,6 +280,10 @@ pub fn router(state: App) -> Router {
         )
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .layer(DefaultBodyLimit::max(8 * 1024))
+        .route(
+            "/settings/recommendations/history",
+            post(discover::import).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
         .route(
             "/settings/downloads/cookies",
             post(cookies::import).layer(DefaultBodyLimit::max(MAX_COOKIE_BYTES + 8 * 1024)),
@@ -714,6 +735,12 @@ fn settings_page(
         NavItem::new("account", "Account", "/settings/account").with_icon(|| icon(ACCOUNT).run()),
         NavItem::new("navidrome", "Navidrome", "/settings/navidrome")
             .with_icon(|| icon(HEADPHONES).run()),
+        NavItem::new(
+            "recommendations",
+            "Recommendations",
+            "/settings/recommendations",
+        )
+        .with_icon(|| icon(HEADPHONES).run()),
         NavItem::new("appearance", "Appearance", "/settings/appearance")
             .with_icon(|| icon(PALETTE).run()),
     ];

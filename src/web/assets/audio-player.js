@@ -60,6 +60,26 @@ function mountPlayer(panel) {
     let seekOnLoad = 0;
     let request = 0;
     let reportedTrack;
+    let listen = {};
+    function resetListen() {
+        listen = { seconds: 0, previous: null, sent: false };
+    }
+    resetListen();
+    audio.addEventListener("timeupdate", () => {
+        const position = audio.currentTime;
+        const delta = position - (listen.previous ?? position);
+        listen.previous = position;
+        if (!current || audio.paused || audio.seeking || listen.sent || !Number.isFinite(audio.duration)) return;
+        if (delta > 0 && delta < 3) listen.seconds += delta;
+        if (listen.seconds < Math.min(240, audio.duration / 2)) return;
+        listen.sent = true;
+        const event = listen;
+        fetch(current.url + "/listen", { method: "POST", keepalive: true })
+            .then(response => { if (!response.ok) event.sent = false; })
+            .catch(() => { event.sent = false; });
+    });
+    audio.addEventListener("seeking", () => { listen.previous = null; });
+    audio.addEventListener("ended", resetListen);
     let playbackReport = Promise.resolve();
     let navidromeReport = Promise.resolve();
     let navidromeState;
@@ -300,6 +320,7 @@ function mountPlayer(panel) {
         if (changed) {
             reportNavidrome("stopped");
             reportedTrack = undefined;
+            resetListen();
         }
         current = track;
         if (changed) loadAnnotations(track.url);

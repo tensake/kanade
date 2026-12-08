@@ -491,6 +491,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recommendation_confirmation_requires_one_verified_recording() -> Result<()> {
+        use crate::recommendations::{confirm_recording, model::Song};
+        let direct = DirectDownloads::default();
+        let item: DownloadTrack = serde_json::from_value(serde_json::json!({
+            "album":{"title":"Record","artists":[{"name":"Band"}],"tracks":[]},
+            "track":{"title":"Song","video":"abcdefghijk","artists":[{"name":"Band"}],"available":true,"duration":180},
+            "artists":[{"name":"Band"}],"number":1
+        }))?;
+        let preview = Arc::new(Preview {
+            title: "Song".into(),
+            settings: DownloadSettings::new("mp3", "{artist}/{album}/{song}".into())?,
+            tracks: vec![PlannedTrack {
+                key: "recording".into(),
+                item,
+                existing: false,
+            }],
+            warnings: vec![],
+        });
+        direct
+            .0
+            .jobs
+            .lock()
+            .unwrap()
+            .previews
+            .insert(2, (Instant::now(), preview.clone()));
+        let mut song = Song {
+            title: "Other recording".into(),
+            artist: "Band".into(),
+            duration: 180,
+            ..Default::default()
+        };
+        assert!(confirm_recording(&direct, 2, &preview, &song, "abcdefghijk").is_err());
+        assert!(direct.activity().is_empty());
+        song.title = "Song".into();
+        assert_eq!(
+            confirm_recording(&direct, 2, &preview, &song, "abcdefghijk")?,
+            2
+        );
+        assert_eq!(direct.activity()[0].task.status, "Queued");
+        Ok(())
+    }
+    #[test]
     fn confirmation_creates_one_job_and_cancellation_removes_it_from_the_queue() -> Result<()> {
         let direct = DirectDownloads::default();
         assert!(direct.confirm(1).is_err());

@@ -112,6 +112,11 @@ mod tests {
     fn ranks_typos_and_falls_back_only_when_nothing_is_close() {
         let song = |title: &str, artist: &str| {
             Arc::new(LibrarySong {
+                duration: 0,
+                recording_id: String::new(),
+                artist_id: String::new(),
+                isrc: String::new(),
+                genre: String::new(),
                 title: title.into(),
                 artist: artist.into(),
                 album: String::new(),

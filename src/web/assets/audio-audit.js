@@ -68,6 +68,19 @@ function bindPage(signal) {
         listen(window, "task-activity-updated", renderPageTasks);
         renderPageTasks();
     }
+    if (document.querySelector("[data-rec-pending]")) {
+        setTimeout(() => window.dispatchEvent(new Event("audio-audit:refresh-view")), 5000);
+    }
+    const related = document.querySelector("[data-related-artists]");
+    if (related) {
+        fetch(related.dataset.relatedArtists, { signal, headers: { Accept: "text/html" } })
+            .then(async response => {
+                if (!response.ok) return;
+                const document = new DOMParser().parseFromString(await response.text(), "text/html");
+                const section = document.querySelector(".discover-playlist");
+                if (section && !signal.aborted) related.replaceWith(section);
+            }).catch(() => {});
+    }
     const artistMetrics = document.querySelector("[data-artist-metrics]");
     if (artistMetrics) {
         void fetch(artistMetrics.dataset.artistMetrics, {

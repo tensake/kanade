@@ -10,7 +10,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     && cp target/compact/audio-audit /audio-audit
 
 FROM python:3.12-alpine3.23
-RUN apk add --no-cache ffmpeg libgcc libssl3 nodejs \
+RUN apk add --no-cache ffmpeg libgcc libssl3 nodejs tzdata \
     && pip install --no-cache-dir yt-dlp yt-dlp-ejs
 COPY --from=builder /audio-audit /usr/local/bin/audio-audit
 EXPOSE 8080

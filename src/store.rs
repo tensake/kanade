@@ -2,6 +2,7 @@ mod auth;
 mod doctor;
 mod metrics;
 mod navidrome;
+pub(crate) mod recommendations;
 mod tracks;
 mod usage;
 
@@ -365,6 +366,7 @@ impl Store {
                 )?;
                 tx.pragma_update(None, "user_version", 16)?;
             }
+            if version < 17 { recommendations::migrate(&tx)?; tx.pragma_update(None,"user_version",17)?; }
             tx.execute("DELETE FROM account_sessions WHERE recovery=1 OR expires_at<=unixepoch()", [])?;
             tx.execute("UPDATE watches SET manual_scan=1 WHERE manual_scan>1", [])?;
             tx.commit()?;

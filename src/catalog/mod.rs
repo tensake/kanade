@@ -350,6 +350,32 @@ impl Catalog {
         })
     }
 
+    /// The Rust client currently omits related-artist carousels from get_artist.
+    pub async fn related_artists(&self, id: &str) -> Result<Value> {
+        let response = self.browse(json!({"browseId":id})).await?;
+        let sections = response
+            .pointer(SINGLE_COLUMN)
+            .or_else(|| response.pointer(TWO_COLUMN))
+            .and_then(Value::as_array)
+            .context("Artist page has no shelves")?;
+        let mut artists = vec![];
+        for shelf in sections
+            .iter()
+            .filter_map(|s| s.get("musicCarouselShelfRenderer"))
+        {
+            for item in rows(&shelf["contents"])
+                .iter()
+                .filter_map(|i| i.get("musicTwoRowItemRenderer"))
+            {
+                let channel = text(&item["navigationEndpoint"]["browseEndpoint"]["browseId"]);
+                if source::channel(channel) && channel != id {
+                    artists.push(json!({"browseId":channel,"title":item["title"]["runs"][0]["text"],"thumbnails":item.pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")}));
+                }
+            }
+        }
+        Ok(Value::Array(artists))
+    }
+
     async fn artist(&self, id: &str) -> Result<Selection> {
         let response = self.browse(json!({"browseId": id})).await?;
         let header = response

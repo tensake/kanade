@@ -168,6 +168,7 @@ pub(super) async fn detail(
                 <div class="watch-catalog" data-track-list=format!("/watches/{id}/tracks")>
                     <sidebar::TaskActivity scope="watcher" />
                     {catalog}
+                    {artist.then(||view!{<section class="discover-playlist" data-related-artists=format!("/watches/{id}/related")><h2>"Similar Artists"</h2><a href=format!("/watches/{id}/related")>"View related artists"</a></section>})}
                 </div>
             </main>
         }).into_response()

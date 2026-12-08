@@ -56,6 +56,10 @@ pub(super) struct Song {
     pub album: Option<String>,
     pub title: Option<String>,
     pub duration: Option<u64>,
+    pub recording_id: String,
+    pub artist_id: String,
+    pub isrc: String,
+    pub genre: String,
     pub number: u32,
     pub rate: Option<u32>,
     pub encoder: Option<String>,
@@ -132,6 +136,16 @@ impl Song {
                 .map(|name| name.trim().to_owned()),
             album: text(Tag::album),
             title: text(Tag::title),
+            recording_id: values(ItemKey::MusicBrainzRecordingId)
+                .next()
+                .unwrap_or_default()
+                .into(),
+            artist_id: values(ItemKey::MusicBrainzArtistId)
+                .next()
+                .unwrap_or_default()
+                .into(),
+            isrc: values(ItemKey::Isrc).next().unwrap_or_default().into(),
+            genre: text(Tag::genre).unwrap_or_default(),
             number: tags().find_map(Tag::track).unwrap_or(0),
             rate: properties.audio_bitrate(),
             encoder: values(ItemKey::EncoderSoftware)

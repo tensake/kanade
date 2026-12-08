@@ -1,4 +1,4 @@
-const pagePath = /^(?:\/|\/library\/songs|\/search|\/doctor|\/direct-download|\/watches(?:\/\d+)?|\/settings(?:\/(?:downloads|appearance|account|navidrome))?|\/appearance|\/edit\/\d+)$/;
+const pagePath = /^(?:\/|\/library\/songs|\/search|\/doctor|\/direct-download|\/discover(?:\/artists\/[A-Za-z0-9_-]+)?|\/watches(?:\/\d+)?|\/settings(?:\/(?:downloads|appearance|account|navidrome|recommendations))?|\/appearance|\/edit\/\d+)$/;
 
 export function enableNavigation(mountPage) {
     const app = document.querySelector(".app");

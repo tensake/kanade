@@ -4,6 +4,7 @@
 mod catalog;
 mod cookies;
 mod navidrome;
+mod recommendations;
 mod settings;
 mod store;
 mod web;
@@ -55,6 +56,8 @@ async fn main() -> Result<()> {
     let app = App {
         auth: web::Auth::new()?,
         navidrome: navidrome::Navidrome::new(&store).await?,
+        providers: recommendations::providers::Providers::new(store.clone())?,
+        rec_wake: Arc::new(Notify::new()),
         store: store.clone(),
         wake: wake.clone(),
         music_root: library.root.clone(),
@@ -89,6 +92,7 @@ async fn main() -> Result<()> {
         doctor,
     ));
     let mut direct_worker = tokio::spawn(direct.run(store, library, direct_catalog));
+    let rec_worker = tokio::spawn(recommendations::run(app.clone()));
     let server = axum::serve(listener, web::router(app)).with_graceful_shutdown(shutdown());
     let result = tokio::select! {
         result = server => result.context("Run the web server"),
@@ -108,6 +112,8 @@ async fn main() -> Result<()> {
     for worker in [&worker, &doctor_worker, &direct_worker] {
         worker.abort();
     }
+    rec_worker.abort();
+    let _ = rec_worker.await;
     usage_task.abort();
     let _ = worker.await;
     let _ = doctor_worker.await;

@@ -22,6 +22,7 @@ const SIDEBAR_WATCH_LIMIT: usize = 6;
 #[derive(Clone, Copy)]
 pub(super) enum NavPage {
     Library,
+    Discover,
     Watchlist,
     Watch(i64),
     Doctor,
@@ -40,6 +41,7 @@ pub(super) async fn sidebar_watches(store: &Store) -> Option<Vec<Watch>> {
 pub(super) fn render(page: NavPage, watches: Option<&[Watch]>) -> impl IntoView + 'static {
     let items = vec![
         NavItem::new("library", "Library", "/").with_icon(|| icon(LIBRARY).run()),
+        NavItem::new("discover", "Discover", "/discover").with_icon(|| icon(COVER).run()),
         NavItem::new("watches", "Watchlist", "/watches").with_icon(|| icon(WATCHLIST).run()),
         NavItem::new("doctor", "Doctor", "/doctor").with_icon(|| icon(DOCTOR).run()),
         NavItem::new("direct-download", "Direct Download", "/direct-download")
@@ -47,6 +49,7 @@ pub(super) fn render(page: NavPage, watches: Option<&[Watch]>) -> impl IntoView 
         NavItem::new("settings", "Settings", "/settings").with_icon(|| icon(SETTINGS).run()),
     ];
     let current = match page {
+        NavPage::Discover => "discover",
         NavPage::Library => "library",
         NavPage::Watchlist | NavPage::Watch(_) => "watches",
         NavPage::Doctor => "doctor",

@@ -80,12 +80,46 @@ struct Payload {
     status: String,
     error: Option<ApiError>,
     song: Option<RemoteSong>,
+    playlist: Option<RemotePlaylist>,
+    playlists: Option<RemotePlaylists>,
+    starred2: Option<Starred>,
     #[serde(default)]
     search_result3: SearchResult,
     #[serde(rename = "openSubsonicExtensions", default)]
     extensions: Vec<Extension>,
 }
 
+#[derive(Deserialize)]
+struct RemotePlaylist {
+    id: String,
+    #[serde(default)]
+    name: String,
+    owner: Option<String>,
+    comment: Option<String>,
+}
+#[derive(Deserialize)]
+struct RemotePlaylists {
+    #[serde(default)]
+    playlist: Vec<RemotePlaylist>,
+}
+#[derive(Deserialize)]
+struct Starred {
+    #[serde(default)]
+    artist: Vec<serde_json::Value>,
+}
+
+#[derive(Debug)]
+struct Rejected(u32);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Navidrome rejected the request (Subsonic error {}).",
+            self.0
+        )
+    }
+}
+impl std::error::Error for Rejected {}
 #[derive(Deserialize)]
 struct ApiError {
     code: u32,
@@ -111,6 +145,17 @@ pub(crate) struct RemoteSong {
     artist: Option<String>,
     album: Option<String>,
     display_artist: Option<String>,
+    cover_art: Option<String>,
+    duration: Option<u64>,
+    play_count: Option<u32>,
+    played: Option<String>,
+    music_brainz_id: Option<String>,
+    #[serde(default)]
+    isrc: Vec<String>,
+    genre: Option<String>,
+    artist_id: Option<String>,
+    #[serde(default)]
+    artists: Vec<serde_json::Value>,
     user_rating: Option<u8>,
     starred: Option<String>,
     #[serde(skip)]
@@ -351,12 +396,12 @@ impl Navidrome {
         Ok(())
     }
 
-    async fn request(
+    async fn send(
         &self,
         settings: &Settings,
         endpoint: &str,
         pairs: &[(&str, &str)],
-    ) -> Result<Payload> {
+    ) -> Result<reqwest::Response> {
         let url = Url::parse(&settings.url)?.join(&format!("rest/{endpoint}.view"))?;
         let salt = base64::Engine::encode(
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -389,6 +434,16 @@ impl Navidrome {
         if !response.status().is_success() {
             bail!("Navidrome returned HTTP {}.", response.status());
         }
+        Ok(response)
+    }
+
+    async fn request(
+        &self,
+        settings: &Settings,
+        endpoint: &str,
+        pairs: &[(&str, &str)],
+    ) -> Result<Payload> {
+        let response = self.send(settings, endpoint, pairs).await?;
         let envelope: Envelope = response
             .json()
             .await
@@ -396,7 +451,7 @@ impl Navidrome {
             .context("Invalid response from Navidrome")?;
         if envelope.result.status != "ok" {
             let code = envelope.result.error.map_or(0, |error| error.code);
-            bail!("Navidrome rejected the request (Subsonic error {code}).");
+            return Err(Rejected(code).into());
         }
         Ok(envelope.result)
     }
@@ -513,6 +568,184 @@ impl Navidrome {
         state.refresh_at = Instant::now() + Duration::from_secs(seconds);
     }
 
+    pub async fn recommendation_account(&self) -> Option<Arc<Settings>> {
+        self.state.lock().await.settings.clone()
+    }
+    pub async fn recommendation_library(
+        &self,
+        account: &Settings,
+        root: &Path,
+    ) -> Result<Vec<crate::recommendations::model::Song>> {
+        let catalog = self.load_catalog(account).await?;
+        let favourites = self
+            .request(account, "getStarred2", &[])
+            .await
+            .ok()
+            .and_then(|r| r.starred2)
+            .map(|r| {
+                r.artist
+                    .into_iter()
+                    .filter_map(|a| a["id"].as_str().map(String::from))
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        Ok(catalog
+            .songs
+            .iter()
+            .map(|s| {
+                let local = s
+                    .path
+                    .as_deref()
+                    .and_then(|p| account.relative_path(p))
+                    .filter(|p| root.join(p).is_file())
+                    .and_then(|p| crate::worker::playback::audio_url(root, &root.join(p)))
+                    .unwrap_or_default();
+                let last = s
+                    .played
+                    .as_deref()
+                    .and_then(|p| chrono::DateTime::parse_from_rfc3339(p).ok())
+                    .map_or(0, |p| p.timestamp());
+                crate::recommendations::model::Song {
+                    title: s.title.clone(),
+                    artist: s.artist.clone().unwrap_or_default(),
+                    album: s.album.clone().unwrap_or_default(),
+                    remote: s.id.clone(),
+                    art: if local.is_empty() {
+                        s.cover_art
+                            .as_ref()
+                            .map(|id| {
+                                format!(
+                                    "/discover/artwork?{}",
+                                    url::form_urlencoded::Serializer::new(String::new())
+                                        .append_pair("id", id)
+                                        .finish()
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    local,
+                    duration: s.duration.unwrap_or(0),
+                    genre: s.genre.clone().unwrap_or_default(),
+                    mbid: s.music_brainz_id.clone().unwrap_or_default(),
+                    artist_mbid: s
+                        .artists
+                        .first()
+                        .and_then(|a| a["musicBrainzId"].as_str())
+                        .unwrap_or_default()
+                        .into(),
+                    isrc: s.isrc.first().cloned().unwrap_or_default(),
+                    plays: s.play_count.unwrap_or(0).max(u32::from(last > 0)),
+                    last,
+                    favourite: s.annotations().favourite,
+                    artist_favourite: s
+                        .artist_id
+                        .as_ref()
+                        .is_some_and(|id| favourites.contains(id)),
+                    ..Default::default()
+                }
+            })
+            .collect())
+    }
+    pub async fn sync_recommendation(
+        &self,
+        settings: &Settings,
+        name: &str,
+        previous: Option<&str>,
+        ids: &[&str],
+    ) -> Result<String> {
+        // Reserve a stable staging name so a lost create response can be recovered without
+        // adopting an unrelated playlist with the same display name.
+        let identity = <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&(
+            &settings.url,
+            &settings.username,
+            name,
+        ))?);
+        let marker = format!("Audio Audit managed playlist {:x}", identity);
+        let staging = format!("{name} [{}]", &marker[marker.len() - 16..]);
+        let replace = async |id: &str| {
+            let mut pairs = vec![("playlistId", id)];
+            pairs.extend(ids.iter().map(|id| ("songId", *id)));
+            self.request(settings, "createPlaylist", &pairs).await
+        };
+        if let Some(id) = previous {
+            match replace(id).await {
+                Ok(_) => return Ok(id.to_owned()),
+                Err(e) if e.downcast_ref::<Rejected>().is_some_and(|r| r.0 == 70) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let existing = self
+            .request(settings, "getPlaylists", &[])
+            .await?
+            .playlists
+            .and_then(|list| {
+                list.playlist.into_iter().find(|p| {
+                    p.owner.as_deref() == Some(settings.username.as_str())
+                        && (p.comment.as_deref() == Some(&marker) || p.name == staging)
+                })
+            });
+        let id = if let Some(p) = existing {
+            replace(&p.id).await?;
+            p.id
+        } else {
+            let mut pairs = vec![("name", staging.as_str())];
+            pairs.extend(ids.iter().map(|id| ("songId", *id)));
+            self.request(settings, "createPlaylist", &pairs)
+                .await?
+                .playlist
+                .context("Navidrome omitted the playlist ID")?
+                .id
+        };
+        self.request(
+            settings,
+            "updatePlaylist",
+            &[("playlistId", &id), ("name", name), ("comment", &marker)],
+        )
+        .await?;
+        Ok(id)
+    }
+    pub async fn recommendation_artwork(&self, id: &str) -> Result<(String, Vec<u8>)> {
+        let account = self
+            .recommendation_account()
+            .await
+            .context("No Navidrome connection")?;
+        let mut response = self
+            .send(&account, "getCoverArt", &[("id", id), ("size", "250")])
+            .await?;
+        let kind = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        anyhow::ensure!(
+            matches!(kind.as_str(), "image/jpeg" | "image/png" | "image/webp"),
+            "Unexpected cover format"
+        );
+        let mut bytes = vec![];
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
+            anyhow::ensure!(
+                bytes.len() + chunk.len() < 4 * 1024 * 1024,
+                "Cover too large"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((kind, bytes))
+    }
+    pub async fn scan_recommendations(&self, settings: &Settings) -> Result<()> {
+        self.request(settings, "startScan", &[]).await?;
+        Ok(())
+    }
+
     pub async fn catalog(&self, reload: bool) -> Arc<Catalog> {
         self.snapshot(reload).await.1
     }
@@ -567,6 +800,14 @@ impl Navidrome {
             return Ok(None);
         };
         self.edit_song(&settings, id, edit).await
+    }
+
+    pub async fn favourite_recommendation(&self, account: &Arc<Settings>, id: &str) -> Result<()> {
+        self.snapshot(true).await;
+        self.edit_song(account, id, AnnotationEdit::Favourite(true))
+            .await?
+            .context("The recommended song is no longer in this Navidrome library")?;
+        Ok(())
     }
 
     async fn edit_song(
@@ -655,6 +896,51 @@ impl Navidrome {
             )
             .await?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recommendation_tests {
+    use super::*;
+    use axum::{Json, Router, extract::RawQuery, routing::get};
+    use serde_json::json;
+    #[tokio::test]
+    async fn replaces_ordered_playlist_by_saved_id() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let calls = Arc::new(SyncMutex::new(Vec::new()));
+        let captured = calls.clone();
+        let server=Router::new().route("/rest/updatePlaylist.view",get(||async{Json(json!({"subsonic-response":{"status":"ok"}}))})).route("/rest/getPlaylists.view",get(||async{Json(json!({"subsonic-response":{"status":"ok","playlists":{"playlist":[{"id":"personal","name":"Discover","owner":"test"}]}}}))})).route("/rest/createPlaylist.view",get(move|RawQuery(q):RawQuery|{let captured=captured.clone();async move{
+ captured.lock().unwrap().push(url::form_urlencoded::parse(q.unwrap().as_bytes()).into_owned().filter(|(k,_)|matches!(k.as_str(),"playlistId"|"name"|"songId")).collect::<Vec<_>>());
+ Json(json!({"subsonic-response":{"status":"ok","playlist":{"id":"persisted"}}}))}}));
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path()).await?;
+        let nd = Navidrome::new(&db).await?;
+        let settings = Settings {
+            url: format!("http://{addr}/"),
+            username: "test".into(),
+            password: "test".into(),
+            path_prefix: String::new(),
+            report_playback: false,
+        };
+        let id = nd
+            .sync_recommendation(&settings, "Discover", None, &["a", "b"])
+            .await?;
+        nd.sync_recommendation(&settings, "Discover", Some(&id), &["b", "c"])
+            .await?;
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0][0].0, "name");
+        assert_eq!(
+            calls[1],
+            vec![
+                ("playlistId".into(), id),
+                ("songId".into(), "b".into()),
+                ("songId".into(), "c".into())
+            ]
+        );
+        task.abort();
         Ok(())
     }
 }

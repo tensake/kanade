@@ -1125,3 +1125,16 @@ html[data-initial-layout] .library-history-form [data-storage-apply]:not([data-s
         clip-path: inset(50%);
     }
 }
+
+.discover, .rediscover, .discover-settings fieldset {display:grid;gap:1rem}
+.discover-playlist {padding:1.2rem;border:1px solid var(--ak-border,currentColor);border-radius:1rem}
+.discover-heading,.discover-actions {display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+.discover-heading img,.related-artists img {object-fit:cover;border-radius:.5rem}
+.discover-heading h2,.discover-heading h3,.discover-heading p {margin:0 0 .35rem}
+.discover-tracks,.related-artists {list-style:none;padding:0}
+.discover-tracks li {padding:.65rem 0}
+.discover-tracks summary {cursor:pointer}
+.discover-settings label,.related-artists a,.related-artists small {display:block}
+.discover-settings input[type=number] {max-width:8rem}
+.related-artists {display:grid;grid-template-columns:repeat(auto-fill,minmax(8rem,1fr));gap:1rem}
+.related-artists strong {display:block}

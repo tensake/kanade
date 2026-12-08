@@ -78,3 +78,28 @@ Deduplication is off by default. When enabled, Doctor compares decoded audio and
 - Cover and lyrics downloads are on by default. Librarian saves `cover.jpg` in album folders and looks for synced lyrics across YouTube Music, LRCLIB, NetEase Cloud Music, and Kugou, with authored YouTube captions as a last source for synced lyrics. It saves synced lyrics as `.lrc` beside the audio and falls back to `.txt` when it finds only plain lyrics. A later scan can add synced lyrics to a track that already has plain lyrics.
 - Select **Edit → Rescan now** from the watchlist or a watch’s detail page to queue a scan immediately. A paused watch refreshes its catalog and stays paused.
 - Each watch shows the total songs and albums in its YouTube Music catalog. Watches check for updates every 24 hours by default. Choose a preset or a custom interval when adding or editing a watch.
+
+## Personalised recommendations
+
+Open **Discover** for Discover Weekly, Hidden Gems, and the three Rediscover playlists. Generation runs in the background. A new profile gets a first generation immediately, then refreshes on Mondays at 06:00 in the server’s local timezone. Compose defaults to UTC. Set `TZ` in `.env` to choose another timezone such as `Europe/London`. **Settings → Recommendations** controls the providers, schedule, playlist sizes, eligibility, cooldown and per-artist limit. **Regenerate** refreshes an individual playlist. Short playlists are expected with a small collection or limited history.
+
+- **Discover Weekly** selects unheard recordings from familiar artists, related artists and song radio. **Hidden Gems** also requires a measured popularity signal. Both default to an eight-week recording cooldown.
+- **Forgotten Favourites** brings back previously enjoyed library songs after 60 days. **Nostalgia** rotates through calendar months with dated listens and shows the selected month. **Discover from Library** selects unheard and infrequently played songs. All three use the existing library exclusively.
+- **Similar Artists** loads when you open an artist watch. Artist pages link to related profiles and offer monitoring when a YouTube Music channel is identified. Results are cached for seven days.
+- Use a track’s **Track actions** to reject a song or artist, request similar music, favourite a Navidrome song or acquire an unavailable recording. Provider credits and reasons appear alongside the tracks.
+
+### Listening history and storage
+
+Audio Audit records its own player listens after half the track or four minutes of playback, whichever comes first. Navidrome supplies individual song counts, last-played dates and favourites. A count alone cannot identify the months when a song was heard. External clients can scrobble to the same ListenBrainz account for dated history.
+
+Enter a public ListenBrainz username to import a recent two-week window and synchronise subsequent listens during generation. For older history, extract a ListenBrainz user export, open **Import historical listens**, and select the monthly JSONL files under its `listens` folder. Imports are batched and repeatable. After importing, regenerate the affected playlists. Eligibility reflects the history available to Audio Audit. [ListenBrainz user exports](https://listenbrainz.readthedocs.io/en/latest/users/api/export.html)
+
+The existing single-account installation stores settings, events, feedback and playlist generations in its SQLite database. Each Navidrome server and username has a separate recommendation profile. The standalone local library uses its own profile. Listening dates use real events, and the taste profile applies a 45-day half-life with logarithmic weights for collection size, favourites and plays.
+
+### Providers, acquisition and sync
+
+Deezer supplies related artists, catalogues, track ranks and fan counts. YouTube Music supplies song radio and artist information through the existing Rust client. ListenBrainz supplies artist radio and recording listener counts. MusicBrainz resolves artist and recording identifiers. Enabled providers receive the seed metadata needed for their lookups. Rate-limited or unavailable providers can reduce the number of suggestions. Popularity lookups are batched or populated progressively and cached. Unknown popularity is ineligible for Hidden Gems.
+
+Automatic acquisition is off by default. Enabling it sends eligible missing tracks through Direct Download, using an exact video ID or a verified recording match. Ambiguous and failed lookups remain visible in Discover for review. Downloaded files use the normal format, layout and verification pipeline. Navidrome playlists use the reserved names **Audio Audit · Discover Weekly**, **Audio Audit · Hidden Gems**, and the corresponding Rediscover names. Audio Audit retains their remote IDs and replaces their contents with the available songs in recommendation order. After a download it requests a library scan and reconciles song IDs. Playback in Audio Audit requires a matching file under its music directory.
+
+The ranking rules and recording matching live in `src/recommendations/model.rs`, provider capabilities in `providers.rs`, and scheduling and reconciliation in `mod.rs`. A single worker and the existing data-directory process lock serialize generations. SQLite retains the previous generation until its replacement commits. Provider credits, scores, reasons, explicit feedback and matched listening events remain available for engagement analysis. An unplayed recommendation incurs no negative feedback.
