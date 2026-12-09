@@ -1,4 +1,14 @@
 use super::*;
+
+#[test]
+fn blacklist_is_permanent_and_accepts_additional_artist_names() {
+    let mut config: Config = serde_json::from_str(r#"{"artist_blacklist":[]}"#).unwrap();
+    assert!(config.artist_blacklisted("  ПОШЛАЯ   МОЛЛИ "));
+    assert!(config.artist_blacklisted("Other artist & Пошлая Молли"));
+    config.artist_blacklist.insert("Another Band".into());
+    assert!(config.artist_blacklisted("another band"));
+    assert!(!config.artist_blacklisted("My Other Band"));
+}
 use crate::store::Store;
 use anyhow::Result;
 
@@ -201,7 +211,7 @@ async fn durable_jobs_feedback_history_and_requests_are_isolated() -> Result<()>
     assert!(db.rec_history(b, k, 56).await?.recent.songs.is_empty());
     db.rec_request(a.clone(), k).await?;
     assert!(db.rec_claim(a.clone(), k, false).await?);
-    db.rec_failed(a.clone(), k).await?;
+    db.rec_failed(a.clone(), k, GENERATION_FAILED).await?;
     drop(db);
     let reopened = Store::open(dir.path()).await?;
     assert_eq!(reopened.rec_job(a, k).await?.generation, j.generation);
@@ -209,7 +219,7 @@ async fn durable_jobs_feedback_history_and_requests_are_isolated() -> Result<()>
 }
 
 #[tokio::test]
-async fn worker_resolves_an_acquisition_after_navidrome_scans() -> Result<()> {
+async fn worker_requires_navidrome_and_resumes_when_available() -> Result<()> {
     use crate::{
         cookies::YouTubeCookies,
         navidrome::Navidrome,
@@ -230,6 +240,7 @@ async fn worker_resolves_an_acquisition_after_navidrome_scans() -> Result<()> {
     let store = Store::open(dir.path()).await?;
     let root = dir.path().join("music");
     std::fs::create_dir(&root)?;
+    std::fs::write(root.join("Local track.mp3"), [])?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let account = Settings {
         url: format!("http://{}/", listener.local_addr()?),
@@ -239,6 +250,19 @@ async fn worker_resolves_an_acquisition_after_navidrome_scans() -> Result<()> {
         report_playback: false,
     };
     let scope = owner(Some(&account));
+    store
+        .rec_append(
+            scope.clone(),
+            "player".into(),
+            vec![(
+                now() - DAY,
+                Song {
+                    remote: "original".into(),
+                    ..Default::default()
+                },
+            )],
+        )
+        .await?;
     let c = Config {
         deezer: false,
         youtube: false,
@@ -250,6 +274,8 @@ async fn worker_resolves_an_acquisition_after_navidrome_scans() -> Result<()> {
         .rec_settings(scope.clone(), c.clone(), next(&c, now()))
         .await?;
     store.save_navidrome_settings(Some(account)).await?;
+    let online = Arc::new(AtomicBool::new(false));
+    let check_online = online.clone();
     let scanned = Arc::new(AtomicBool::new(false));
     let check_scan = scanned.clone();
     let set_scan = scanned.clone();
@@ -257,12 +283,17 @@ async fn worker_resolves_an_acquisition_after_navidrome_scans() -> Result<()> {
     let writes = synced.clone();
     let routes=Router::new()
         .route("/rest/search3.view",get(move|Query(q):Query<HashMap<String,String>>|{
+            let online = check_online.load(Ordering::SeqCst);
             let mut songs=vec![];
             if q["songOffset"]=="0"{
                 songs.push(json!({"id":"original","title":"Unheard","artist":"Seed","album":"First album","duration":180}));
                 if check_scan.load(Ordering::SeqCst){songs.push(json!({"id":"installed","title":"Acquired","artist":"Band","album":"Record","duration":235}))}
             }
-            async move{Json(json!({"subsonic-response":{"status":"ok","searchResult3":{"song":songs}}}))}
+            async move{if online {
+                Json(json!({"subsonic-response":{"status":"ok","searchResult3":{"song":songs}}}))
+            } else {
+                Json(json!({"subsonic-response":{"status":"failed","error":{"code":0,"message":"Unavailable"}}}))
+            }}
         }))
         .route("/rest/startScan.view",get(move||{set_scan.store(true,Ordering::SeqCst);async{Json(json!({"subsonic-response":{"status":"ok"}}))}}))
         .route("/rest/createPlaylist.view",get(move|RawQuery(q):RawQuery|{
@@ -288,6 +319,22 @@ async fn worker_resolves_an_acquisition_after_navidrome_scans() -> Result<()> {
         playback: Playback::new(root.clone()),
         library: Library::new(root, store.download_settings().await?)?,
     };
+    tick(&app).await?;
+    for kind in KINDS {
+        let offline = store.rec_job(scope.clone(), kind).await?;
+        assert_eq!(offline.generation, 0);
+        assert_eq!(offline.status, NAVIDROME_UNAVAILABLE);
+    }
+    assert_eq!(
+        navidrome_library(&app, None).await.err(),
+        Some(NAVIDROME_NOT_CONNECTED)
+    );
+    assert!(synced.lock().unwrap().is_empty());
+
+    online.store(true, Ordering::SeqCst);
+    for kind in KINDS {
+        store.rec_request(scope.clone(), kind).await?;
+    }
     tick(&app).await?;
     for kind in KINDS {
         let j = store.rec_job(scope.clone(), kind).await?;

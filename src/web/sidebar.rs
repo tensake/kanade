@@ -41,8 +41,8 @@ pub(super) async fn sidebar_watches(store: &Store) -> Option<Vec<Watch>> {
 pub(super) fn render(page: NavPage, watches: Option<&[Watch]>) -> impl IntoView + 'static {
     let items = vec![
         NavItem::new("library", "Library", "/").with_icon(|| icon(LIBRARY).run()),
-        NavItem::new("discover", "Discover", "/discover").with_icon(|| icon(COVER).run()),
         NavItem::new("watches", "Watchlist", "/watches").with_icon(|| icon(WATCHLIST).run()),
+        NavItem::new("discover", "Discover", "/discover").with_icon(|| icon(COVER).run()),
         NavItem::new("doctor", "Doctor", "/doctor").with_icon(|| icon(DOCTOR).run()),
         NavItem::new("direct-download", "Direct Download", "/direct-download")
             .with_icon(|| icon(DOWNLOAD).run()),

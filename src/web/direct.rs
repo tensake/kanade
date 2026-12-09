@@ -169,15 +169,36 @@ struct Activity {
     doctor: Vec<RunSummary>,
     downloads: Vec<DownloadActivity>,
     watcher: Option<TaskStatus>,
+    recommendations: Vec<TaskStatus>,
 }
 
 pub(super) async fn activity(State(app): State<App>) -> Response {
+    let settings = app.navidrome.recommendation_account().await;
+    let recommendations = app
+        .store
+        .rec_activity(crate::recommendations::owner(settings.as_deref()))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(kind, status)| TaskStatus {
+            id: format!("recommendation:{}", kind.key()),
+            kind: "recommendation",
+            title: kind.name().into(),
+            href: format!("/discover#{}", kind.key()),
+            status,
+            done: 0,
+            total: 0,
+            fraction: None,
+            detail: None,
+        })
+        .collect();
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(Activity {
             doctor: app.doctor.open_runs(),
             downloads: app.direct.activity(),
             watcher: app.watch_activity.current(),
+            recommendations,
         }),
     )
         .into_response()

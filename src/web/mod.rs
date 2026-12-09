@@ -342,6 +342,8 @@ const DOWNLOAD: &str = "M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4";
 const DOCTOR: &str = "M12 8v8m-4-4h8M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z";
 const ACCOUNT: &str = "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z";
 const HEADPHONES: &str = "M3 14v-2a9 9 0 0 1 18 0v2M3 14h2a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2H4a1 1 0 0 1-1-1Zm18 0h-2a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h1a1 1 0 0 0 1-1Z";
+const RECOMMENDATIONS: &str =
+    "M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2ZM20 15v6m-3-3h6M4 3v4M2 5h4";
 const PALETTE: &str = "M12 3a9 9 0 1 0 0 18h1.3a1.7 1.7 0 0 0 1-3.1 1.5 1.5 0 0 1 .9-2.7H18c2 0 3-1.7 3-4a9 9 0 0 0-9-8ZM7 12h.01M9 7.5h.01m5-.5h.01m3.5 4h.01";
 
 fn page(
@@ -740,7 +742,7 @@ fn settings_page(
             "Recommendations",
             "/settings/recommendations",
         )
-        .with_icon(|| icon(HEADPHONES).run()),
+        .with_icon(|| icon(RECOMMENDATIONS).run()),
         NavItem::new("appearance", "Appearance", "/settings/appearance")
             .with_icon(|| icon(PALETTE).run()),
     ];

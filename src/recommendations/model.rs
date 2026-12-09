@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const DAY: i64 = 86400;
+pub const PERMANENTLY_BLOCKED_ARTIST: &str = "Пошлая Молли";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Weekly,
@@ -58,12 +59,15 @@ impl Kind {
 pub struct Config {
     pub sizes: BTreeMap<String, usize>,
     pub disabled: BTreeSet<String>,
+    pub artist_blacklist: BTreeSet<String>,
     pub deezer: bool,
     pub youtube: bool,
     pub listenbrainz: bool,
     pub musicbrainz: bool,
     pub username: String,
     pub acquire: bool,
+    pub discard_rating: u8,
+    pub keep_rating: u8,
     pub days: i64,
     pub hour: i64,
     pub cooldown: i64,
@@ -81,12 +85,15 @@ impl Default for Config {
                 .map(|k| (k.key().into(), if k == Kind::Gems { 20 } else { 30 }))
                 .into(),
             disabled: Default::default(),
+            artist_blacklist: Default::default(),
             deezer: true,
             youtube: true,
             listenbrainz: true,
             musicbrainz: true,
             username: String::new(),
-            acquire: false,
+            acquire: true,
+            discard_rating: 3,
+            keep_rating: 4,
             days: 7,
             hour: 6,
             cooldown: 56,
@@ -97,6 +104,20 @@ impl Default for Config {
             library_plays: 3,
             obscurity: 35,
         }
+    }
+}
+
+impl Config {
+    pub fn artist_blacklisted(&self, artist: &str) -> bool {
+        let blocked = |name: &str| {
+            let name = norm(name);
+            name == norm(PERMANENTLY_BLOCKED_ARTIST)
+                || self
+                    .artist_blacklist
+                    .iter()
+                    .any(|entry| norm(entry) == name)
+        };
+        blocked(artist) || artist.split([',', '&', ';']).any(blocked)
     }
 }
 
@@ -122,6 +143,10 @@ pub struct Song {
     pub last: i64,
     pub artist_favourite: bool,
     pub favourite: bool,
+    #[serde(default)]
+    pub rating: u8,
+    #[serde(default)]
+    pub temporary: bool,
     pub months: BTreeMap<String, u32>,
     pub effective: f64,
     pub sources: BTreeSet<String>,
@@ -135,6 +160,8 @@ pub struct Song {
     pub score: f64,
     pub acquisition: String,
     pub job: Option<u64>,
+    pub job_track: Option<usize>,
+    pub matched_audio: String,
 }
 pub fn norm(s: &str) -> String {
     s.split_whitespace()
@@ -398,7 +425,8 @@ pub fn generate(
         .map(Song::label)
         .collect();
     for s in &pool.songs {
-        if (kind.external() && uncertain_listens.contains(&s.label()))
+        if c.artist_blacklisted(&s.artist)
+            || (kind.external() && uncertain_listens.contains(&s.label()))
             || history.blocked.find(s).is_some()
             || history.blocked_artists.contains(&norm(&s.artist))
             || history.recent.find(s).is_some()

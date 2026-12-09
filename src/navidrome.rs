@@ -593,10 +593,9 @@ impl Navidrome {
             .songs
             .iter()
             .map(|s| {
-                let local = s
-                    .path
-                    .as_deref()
-                    .and_then(|p| account.relative_path(p))
+                let path = s.path.as_deref().and_then(|p| account.relative_path(p));
+                let local = path
+                    .as_ref()
                     .filter(|p| root.join(p).is_file())
                     .and_then(|p| crate::worker::playback::audio_url(root, &root.join(p)))
                     .unwrap_or_default();
@@ -639,6 +638,9 @@ impl Navidrome {
                     plays: s.play_count.unwrap_or(0).max(u32::from(last > 0)),
                     last,
                     favourite: s.annotations().favourite,
+                    rating: s.annotations().rating,
+                    temporary: path
+                        .is_some_and(|p| p.starts_with(crate::recommendations::trials::DIR)),
                     artist_favourite: s
                         .artist_id
                         .as_ref()

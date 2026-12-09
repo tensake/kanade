@@ -1,5 +1,7 @@
+mod matching;
 pub mod model;
 pub mod providers;
+pub(crate) mod trials;
 use crate::{navidrome::Settings, web::App, worker::usage::LibrarySong};
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, Local, TimeZone};
@@ -57,28 +59,43 @@ pub fn local(s: &LibrarySong) -> Song {
         ..Default::default()
     }
 }
-async fn library(app: &App, a: Option<&Settings>) -> Result<Pool> {
+const NAVIDROME_NOT_CONNECTED: &str =
+    "Navidrome is not connected. Connect it in Settings → Navidrome.";
+const NAVIDROME_UNAVAILABLE: &str =
+    "Navidrome is unreachable or its library could not be loaded. Check Settings → Navidrome.";
+const GENERATION_FAILED: &str = "Generation failed. Will retry.";
+pub(crate) const SHARED_LIBRARY_REQUIRED: &str =
+    "Enable Report Real Path and use the same music folder as Navidrome";
+
+async fn navidrome_library(
+    app: &App,
+    account: Option<&Settings>,
+) -> Result<Vec<Song>, &'static str> {
+    let account = account.ok_or(NAVIDROME_NOT_CONNECTED)?;
+    app.navidrome
+        .recommendation_library(account, &app.music_root)
+        .await
+        .map_err(|error| {
+            eprintln!("Load Navidrome library for recommendations: {error}");
+            NAVIDROME_UNAVAILABLE
+        })
+}
+
+async fn profile(app: &App, scope: &str, config: &Config, tracks: Vec<Song>) -> Result<Pool> {
     let mut pool = Pool::default();
-    if let Some(a) = a {
-        let tracks = app
-            .navidrome
-            .recommendation_library(a, &app.music_root)
-            .await?;
-        let mut observed = vec![];
-        for s in tracks {
-            if s.last > 0 {
-                observed.push((s.last, s.clone()));
-            }
-            pool.insert(s);
+    let mut observed = Vec::new();
+    for song in tracks {
+        if song.last > 0 {
+            observed.push((song.last, song.clone()));
         }
-        app.store
-            .rec_append(owner(Some(a)), "navidrome".into(), observed)
-            .await?;
+        pool.insert(song);
     }
-    for s in &app.usage.snapshot().await?.songs {
-        pool.insert(local(s));
-    }
-    Ok(pool)
+    app.store
+        .rec_append(scope.into(), "navidrome".into(), observed)
+        .await?;
+    app.store
+        .recommendation_profile(scope.into(), format!("lb:{}", config.username), pool, now())
+        .await
 }
 
 pub(crate) fn apply_events(
@@ -145,7 +162,11 @@ async fn generate_one(
         let mut seeds: Vec<_> = pool
             .songs
             .iter()
-            .filter(|s| !s.artist.is_empty() && !history.blocked_artists.contains(&norm(&s.artist)))
+            .filter(|s| {
+                !s.artist.is_empty()
+                    && !config.artist_blacklisted(&s.artist)
+                    && !history.blocked_artists.contains(&norm(&s.artist))
+            })
             .collect();
         seeds.sort_by(|a, b| {
             let weight = |s: &Song| {
@@ -226,35 +247,143 @@ async fn generate_one(
         .await
 }
 
-async fn enqueue(app: &App, s: &Song) -> Result<u64> {
-    let video = if s.video.is_empty() {
-        app.providers
-            .yt_match(s)
-            .await?
-            .context("Exact recording unavailable")?
-            .video
+const NO_VERIFIED_RECORDING: &str = "No verified recording found";
+const YOUTUBE_SEARCH_FAILED: &str = "YouTube Music search failed";
+const YOUTUBE_RECORDING_FAILED: &str = "Matched recording could not be opened";
+
+enum TrialFailure {
+    NoMatch,
+    Search(anyhow::Error),
+    Prepare(anyhow::Error),
+}
+
+impl std::fmt::Display for TrialFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.status())?;
+        match self {
+            Self::NoMatch => Ok(()),
+            Self::Search(error) | Self::Prepare(error) => write!(f, ": {error:#}"),
+        }
+    }
+}
+
+impl TrialFailure {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::NoMatch => NO_VERIFIED_RECORDING,
+            Self::Search(_) => YOUTUBE_SEARCH_FAILED,
+            Self::Prepare(_) => YOUTUBE_RECORDING_FAILED,
+        }
+    }
+}
+
+pub(crate) fn terminal_match_status(status: &str) -> bool {
+    matches!(
+        status,
+        "Exact download unavailable"
+            | NO_VERIFIED_RECORDING
+            | YOUTUBE_SEARCH_FAILED
+            | YOUTUBE_RECORDING_FAILED
+    )
+}
+
+struct PreparedRecording {
+    video: String,
+    audio: String,
+    download: Option<crate::worker::direct::PlannedTrack>,
+}
+
+async fn prepare_track(
+    app: &App,
+    scope: &str,
+    kind: Kind,
+    song: &Song,
+    library: &crate::worker::Library,
+    settings: &crate::settings::DownloadSettings,
+) -> std::result::Result<PreparedRecording, TrialFailure> {
+    let candidates = if crate::catalog::source::video(&song.video) {
+        vec![song.clone()]
     } else {
-        s.video.clone()
+        app.providers
+            .yt_matches(song)
+            .await
+            .map_err(TrialFailure::Search)?
     };
-    ensure!(crate::catalog::source::video(&video), "Invalid video ID");
-    let mut library = app.library.clone();
-    library.configure(app.store.download_settings().await?);
-    let (job, preview) = app
-        .direct
-        .preview(
-            &format!("https://music.youtube.com/watch?v={video}"),
-            &library,
+    let mut failure = TrialFailure::NoMatch;
+    for candidate in candidates.into_iter().take(3) {
+        match prepare_recording(app, scope, kind, candidate, library, settings).await {
+            Ok(recording) => return Ok(recording),
+            Err(error) => failure = TrialFailure::Prepare(error),
+        }
+    }
+    Err(failure)
+}
+
+async fn prepare_recording(
+    app: &App,
+    scope: &str,
+    kind: Kind,
+    candidate: Song,
+    library: &crate::worker::Library,
+    settings: &crate::settings::DownloadSettings,
+) -> Result<PreparedRecording> {
+    let video = &candidate.video;
+    let mut staged = library.clone();
+    let prefix = trials::prefix(scope);
+    let mut temporary = settings.clone();
+    temporary.layout = format!("{prefix}/{video}/{}", temporary.layout);
+    staged.configure(temporary.clone());
+    let preview = app.direct.prepare_trial(video, &staged).await?;
+    verify_recording(&preview, &candidate, video)?;
+    let mut entry = preview
+        .tracks
+        .into_iter()
+        .next()
+        .context("No verified track")?;
+    let item = &entry.item;
+    let audio = |path| {
+        crate::worker::playback::audio_url(&library.root, path)
+            .context("Unsupported recording path")
+    };
+    if let Some(existing) = &entry.existing_path {
+        return Ok(PreparedRecording {
+            video: candidate.video,
+            audio: audio(existing)?,
+            download: None,
+        });
+    }
+    let destination = |from: &crate::worker::Library| {
+        from.destination(&item.album, &item.track, &item.artists, item.number)
+    };
+    let staged_path = destination(&staged)?;
+    let permanent_path = destination(library)?;
+    let relative = |path: &std::path::Path| -> Result<String> {
+        Ok(path
+            .strip_prefix(&library.root)?
+            .to_str()
+            .context("Unsupported recording path")?
+            .into())
+    };
+    app.store
+        .rec_trial(
+            scope.into(),
+            kind,
+            relative(&staged_path)?,
+            relative(&permanent_path)?,
         )
         .await?;
-    confirm_recording(&app.direct, job, &preview, s, &video)
+    entry.layout = Some(temporary.layout);
+    Ok(PreparedRecording {
+        video: candidate.video,
+        audio: audio(&staged_path)?,
+        download: Some(entry),
+    })
 }
-pub(crate) fn confirm_recording(
-    direct: &crate::worker::direct::DirectDownloads,
-    job: u64,
+pub(crate) fn verify_recording(
     preview: &crate::worker::direct::Preview,
     s: &Song,
     video: &str,
-) -> Result<u64> {
+) -> Result<()> {
     let [entry] = preview.tracks.as_slice() else {
         anyhow::bail!("Single recording required")
     };
@@ -276,8 +405,7 @@ pub(crate) fn confirm_recording(
         verified.video == video && s.matches(&verified),
         "Recording mismatch"
     );
-    direct.confirm(job)?;
-    Ok(job)
+    Ok(())
 }
 async fn reconcile(
     app: &App,
@@ -293,15 +421,42 @@ async fn reconcile(
     }
     let mut changed = false;
     let mut scan = false;
-    let mut remaining = 2;
     for s in &mut j.playlist.tracks {
-        if let Some(i) = base.find(s).filter(|&i| base.songs[i].owned()) {
+        if config.artist_blacklisted(&s.artist) {
+            if s.acquisition != "Artist blocked" {
+                s.acquisition = "Artist blocked".into();
+                s.job = None;
+                s.job_track = None;
+                changed = true;
+                j.synced = false;
+            }
+            continue;
+        }
+        let existing = (!s.matched_audio.is_empty())
+            .then(|| {
+                base.songs
+                    .iter()
+                    .position(|song| song.local == s.matched_audio)
+            })
+            .flatten()
+            .or_else(|| base.find(s).filter(|&i| base.songs[i].owned()))
+            .or_else(|| matching::library_match(s, &base.songs));
+        if let Some(i) = existing {
             let hit = &base.songs[i];
             if s.remote != hit.remote || s.local != hit.local {
                 s.remote.clone_from(&hit.remote);
                 s.local.clone_from(&hit.local);
                 changed = true;
                 j.synced = false;
+            }
+            if s.rating != hit.rating
+                || s.favourite != hit.favourite
+                || s.temporary != hit.temporary
+            {
+                s.rating = hit.rating;
+                s.favourite = hit.favourite;
+                s.temporary = hit.temporary;
+                changed = true;
             }
             if s.owned()
                 && !s.acquisition.is_empty()
@@ -310,6 +465,7 @@ async fn reconcile(
             {
                 s.acquisition = "Available".into();
                 s.job = None;
+                s.job_track = None;
                 changed = true;
             }
         }
@@ -320,10 +476,7 @@ async fn reconcile(
         if let Some(job) = s.job {
             let status = app
                 .direct
-                .activity()
-                .into_iter()
-                .find(|v| v.task.id == format!("download:{job}"))
-                .map(|a| a.task.status)
+                .track_status(job, s.job_track)
                 .unwrap_or("Interrupted");
             if s.acquisition != status {
                 s.acquisition = status.into();
@@ -340,25 +493,89 @@ async fn reconcile(
                     }
                     .into();
                 }
-                "Failed" | "Cancelled" | "Interrupted" | "Completed with errors" => s.job = None,
+                "Interrupted" => {
+                    s.acquisition = "Pending".into();
+                    s.job = None;
+                }
+                "Failed" | "Cancelled" | "Completed with errors" => s.job = None,
                 _ => {}
             }
-        }
-        if !s.owned() && remaining > 0 && matches!(s.acquisition.as_str(), "Requested" | "Pending")
-        {
-            remaining -= 1;
-            if config.acquire || s.acquisition == "Requested" {
-                match enqueue(app, s).await {
-                    Ok(id) => {
-                        s.job = Some(id);
-                        s.acquisition = "Queued".into()
-                    }
-                    Err(_) => s.acquisition = "Exact download unavailable".into(),
-                }
-            } else {
-                s.acquisition.clear()
+            if s.job.is_none() {
+                s.job_track = None;
+                changed = true;
             }
-            changed = true;
+        }
+    }
+    let playlist = format!("{scope}:{}", k.key());
+    if k.external() && !app.direct.playlist_active(&playlist) {
+        let mut acquisitions: Vec<usize> = j
+            .playlist
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, song)| {
+                !song.owned() && matches!(song.acquisition.as_str(), "Requested" | "Pending")
+            })
+            .map(|(index, _)| index)
+            .collect();
+        acquisitions.sort_by_key(|&index| {
+            let song = &j.playlist.tracks[index];
+            (song.acquisition != "Requested", song.video.is_empty())
+        });
+        if !acquisitions.is_empty() {
+            let shared_library = base.songs.iter().any(|song| !song.local.is_empty());
+            let settings = app.store.download_settings().await?;
+            let mut library = app.library.clone();
+            library.configure(settings.clone());
+            app.store
+                .rec_download_preparation(scope.into(), k, true)
+                .await?;
+            let mut tracks = Vec::new();
+            let mut positions = Vec::new();
+            for index in acquisitions {
+                let s = &mut j.playlist.tracks[index];
+                if !shared_library {
+                    s.acquisition = SHARED_LIBRARY_REQUIRED.into();
+                } else if config.acquire || s.acquisition == "Requested" {
+                    match prepare_track(app, scope, k, s, &library, &settings).await {
+                        Ok(recording) => {
+                            s.video = recording.video;
+                            s.matched_audio = recording.audio;
+                            if let Some(track) = recording.download {
+                                positions.push(index);
+                                tracks.push(track);
+                            } else {
+                                scan = true;
+                                s.acquisition = "Scan requested".into();
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("Recommendation download for {}: {error}", s.title);
+                            s.acquisition = error.status().into();
+                        }
+                    }
+                } else {
+                    s.acquisition.clear();
+                }
+                changed = true;
+            }
+            app.store
+                .rec_download_preparation(scope.into(), k, false)
+                .await?;
+            if !tracks.is_empty() {
+                let id = app.direct.queue_playlist(
+                    playlist,
+                    format!("{} · Downloads", k.name()),
+                    settings,
+                    tracks,
+                )?;
+                for (position, index) in positions.into_iter().enumerate() {
+                    let song = &mut j.playlist.tracks[index];
+                    song.job = Some(id);
+                    song.job_track = Some(position);
+                    song.acquisition = "Queued".into();
+                }
+            }
         }
     }
     if changed {
@@ -367,7 +584,9 @@ async fn reconcile(
     }
     if let Some(a) = a {
         if scan {
-            app.navidrome.scan_recommendations(a).await?;
+            if let Err(error) = app.navidrome.scan_recommendations(a).await {
+                eprintln!("Awaiting Navidrome's next library scan: {error}");
+            }
             for s in &mut j.playlist.tracks {
                 if s.acquisition == "Scan requested" {
                     s.acquisition = "Awaiting library scan".into();
@@ -381,7 +600,10 @@ async fn reconcile(
                 .playlist
                 .tracks
                 .iter()
-                .filter_map(|s| (!s.remote.is_empty()).then_some(s.remote.as_str()))
+                .filter_map(|s| {
+                    (!s.remote.is_empty() && !config.artist_blacklisted(&s.artist))
+                        .then_some(s.remote.as_str())
+                })
                 .collect::<Vec<_>>();
             if !ids.is_empty() || j.remote.is_some() {
                 j.remote = Some(
@@ -407,7 +629,6 @@ async fn tick(app: &App) -> Result<()> {
     let scope = owner(a);
     let c = app.store.rec_config(scope.clone()).await?;
     let mut base = None;
-    let mut history_checked = false;
     for k in KINDS {
         let enabled = !c.disabled.contains(k.key());
         let claim = app.store.rec_claim(scope.clone(), k, enabled).await?;
@@ -415,7 +636,8 @@ async fn tick(app: &App) -> Result<()> {
         let pending = job.generation > 0
             && ((!job.synced && a.is_some())
                 || job.playlist.tracks.iter().any(|s| {
-                    s.job.is_some()
+                    (s.acquisition != "Artist blocked" && c.artist_blacklisted(&s.artist))
+                        || s.job.is_some()
                         || matches!(
                             s.acquisition.as_str(),
                             "Pending" | "Requested" | "Scan requested" | "Awaiting library scan"
@@ -424,43 +646,57 @@ async fn tick(app: &App) -> Result<()> {
         if !claim && !pending {
             continue;
         }
-        if claim && !history_checked && c.listenbrainz && !c.username.is_empty() {
-            history_checked = true;
-            if app
-                .providers
-                .sync_history(&scope, &c.username)
-                .await
-                .is_err()
-            {
-                eprintln!("ListenBrainz history unavailable; using previously imported listens");
-            }
-        }
         if base.is_none() {
-            match library(app, a).await {
-                Ok(pool) => {
-                    base = Some(
-                        app.store
-                            .recommendation_profile(
-                                scope.clone(),
-                                format!("lb:{}", c.username),
-                                pool,
-                                now(),
-                            )
-                            .await?,
-                    );
-                }
-                Err(e) => {
-                    if claim {
-                        app.store.rec_failed(scope.clone(), k).await?
+            base = Some(match navidrome_library(app, a).await {
+                Ok(tracks) => {
+                    if claim
+                        && c.listenbrainz
+                        && !c.username.is_empty()
+                        && app
+                            .providers
+                            .sync_history(&scope, &c.username)
+                            .await
+                            .is_err()
+                    {
+                        eprintln!(
+                            "ListenBrainz history unavailable; using previously imported listens"
+                        );
                     }
-                    return Err(e);
+                    Ok(profile(app, &scope, &c, tracks).await?)
                 }
-            }
+                Err(message) => Err(message),
+            });
         }
-        let base = base.as_ref().unwrap();
-        if claim && let Err(e) = generate_one(app, a, &scope, &c, k, base).await {
+        let base = match base.as_mut().unwrap() {
+            Ok(base) => base,
+            Err(message) => {
+                if claim {
+                    app.store.rec_failed(scope.clone(), k, message).await?;
+                }
+                continue;
+            }
+        };
+        if claim
+            && let Err(e) = async {
+                let previous = app.store.rec_job(scope.clone(), k).await?;
+                trials::review(
+                    app,
+                    a.context("Navidrome is required")?,
+                    &scope,
+                    k,
+                    &c,
+                    &previous.playlist,
+                    base,
+                )
+                .await?;
+                generate_one(app, a, &scope, &c, k, base).await
+            }
+            .await
+        {
             eprintln!("Generate {}: {e}", k.name());
-            app.store.rec_failed(scope.clone(), k).await?;
+            app.store
+                .rec_failed(scope.clone(), k, GENERATION_FAILED)
+                .await?;
             continue;
         }
         if owner(app.navidrome.recommendation_account().await.as_deref()) != scope {

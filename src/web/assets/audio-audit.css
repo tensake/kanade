@@ -195,6 +195,8 @@ html[data-sidebar-collapsed] .app .app-sidebar-watch-panel {
 }
 .sidebar-task[data-task-kind="download"] { --task-color: #36a86d; }
 .sidebar-task[data-task-kind="watcher"] { --task-color: #c49224; }
+.sidebar-task[data-task-kind="recommendation"],
+.sidebar-task[data-task-kind="recommendation-download"] { --task-color: #d63f88; }
 .app .sidebar-task-link {
     display: grid;
     gap: .15rem;

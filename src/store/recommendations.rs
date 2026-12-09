@@ -15,6 +15,10 @@ pub fn migrate(tx: &Transaction<'_>) -> tokio_rusqlite::rusqlite::Result<()> {
  CREATE TABLE IF NOT EXISTS rec_requests(owner TEXT,generation INTEGER,position INTEGER, PRIMARY KEY(owner,generation,position));
  CREATE TABLE IF NOT EXISTS rec_cache(key TEXT PRIMARY KEY,stamp INTEGER,data TEXT);")
 }
+pub fn migrate_trials(tx: &Transaction<'_>) -> tokio_rusqlite::rusqlite::Result<()> {
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS rec_trials(owner TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,destination TEXT NOT NULL,PRIMARY KEY(owner,path));
+        CREATE TABLE IF NOT EXISTS rec_ratings(owner TEXT NOT NULL,remote TEXT NOT NULL,action TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(owner,remote));")
+}
 #[derive(Default)]
 pub struct Job {
     pub due: i64,
@@ -26,6 +30,115 @@ pub struct Job {
     pub playlist: Playlist,
 }
 impl Store {
+    pub async fn rec_trial(
+        &self,
+        owner: String,
+        kind: Kind,
+        path: String,
+        destination: String,
+    ) -> Result<()> {
+        self.0
+            .call(move |db| {
+                db.execute(
+                    "INSERT OR IGNORE INTO rec_trials VALUES(?,?,?,?)",
+                    params![owner, kind.key(), path, destination],
+                )
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn rec_trials(&self, owner: String, kind: Kind) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .0
+            .call(move |db| {
+                let mut stmt =
+                    db.prepare("SELECT path,destination FROM rec_trials WHERE owner=? AND kind=?")?;
+                stmt.query_map(params![owner, kind.key()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect()
+            })
+            .await?)
+    }
+
+    pub async fn rec_finish_trial(&self, owner: String, path: String) -> Result<()> {
+        self.0
+            .call(move |db| {
+                db.execute(
+                    "DELETE FROM rec_trials WHERE owner=? AND path=?",
+                    params![owner, path],
+                )
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn rec_ratings(
+        &self,
+        owner: String,
+        ratings: Vec<(Song, &'static str)>,
+    ) -> Result<()> {
+        self.0
+            .call_raw(move |db| -> Result<()> {
+                let tx = db.transaction()?;
+                for (song, action) in ratings {
+                    if action.is_empty() {
+                        tx.execute(
+                            "DELETE FROM rec_ratings WHERE owner=? AND remote=?",
+                            params![owner, song.remote],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO rec_ratings VALUES(?,?,?,?)",
+                            params![owner, song.remote, action, serde_json::to_string(&song)?],
+                        )?;
+                    }
+                }
+                Ok(tx.commit()?)
+            })
+            .await?
+    }
+    pub async fn rec_activity(&self, owner: String) -> Result<Vec<(Kind, &'static str)>> {
+        Ok(self.0.call(move |db| {
+            let mut query = db.prepare("SELECT kind,status FROM rec_jobs WHERE owner=? AND status IN ('Generating','Queued','Preparing downloads') ORDER BY status,kind")?;
+            let rows = query.query_map([owner], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            let mut tasks = Vec::new();
+            for row in rows {
+                let (kind, status) = row?;
+                if let Some(kind) = Kind::parse(&kind) {
+                    let status = match status.as_str() {
+                        "Generating" => "Generating",
+                        "Preparing downloads" => "Preparing downloads",
+                        _ => "Queued",
+                    };
+                    tasks.push((kind, status));
+                }
+            }
+            Ok::<_, tokio_rusqlite::rusqlite::Error>(tasks)
+        }).await?)
+    }
+    pub async fn rec_download_preparation(
+        &self,
+        owner: String,
+        kind: Kind,
+        preparing: bool,
+    ) -> Result<()> {
+        let (before, after) = if preparing {
+            ("", "Preparing downloads")
+        } else {
+            ("Preparing downloads", "")
+        };
+        self.0
+            .call(move |db| {
+                db.execute(
+                    "UPDATE rec_jobs SET status=? WHERE owner=? AND kind=? AND status=?",
+                    params![after, owner, kind.key(), before],
+                )
+            })
+            .await?;
+        Ok(())
+    }
     pub async fn rec_config(&self, owner: String) -> Result<Config> {
         self.0
             .call_raw(move |db| -> Result<_> {
@@ -91,13 +204,24 @@ impl Store {
                 db.execute(
                     "UPDATE rec_jobs SET status='Queued',requested=1 WHERE status='Generating'",
                     [],
+                )?;
+                db.execute(
+                    "UPDATE rec_jobs SET status='' WHERE status='Preparing downloads'",
+                    [],
                 )
             })
             .await?;
         Ok(())
     }
-    pub async fn rec_failed(&self, owner: String, k: Kind) -> Result<()> {
-        self.0.call(move|db|db.execute("UPDATE rec_jobs SET status='Generation failed. Will retry.',due=? WHERE owner=? AND kind=?",params![now()+900,owner,k.key()])).await?;
+    pub async fn rec_failed(&self, owner: String, k: Kind, status: &'static str) -> Result<()> {
+        self.0
+            .call(move |db| {
+                db.execute(
+                    "UPDATE rec_jobs SET status=?,due=? WHERE owner=? AND kind=?",
+                    params![status, now() + 900, owner, k.key()],
+                )
+            })
+            .await?;
         Ok(())
     }
     pub async fn rec_publish(&self, owner: String, k: Kind, p: &Playlist, due: i64) -> Result<()> {
@@ -122,7 +246,8 @@ impl Store {
             tx.execute("UPDATE rec_jobs SET playlist_id=?,synced=? WHERE owner=? AND kind=? AND generation=?",params![j.remote,j.synced,owner,k.key(),j.generation])?;
             tx.execute("UPDATE rec_generations SET data=? WHERE owner=? AND id=?",params![data,owner,j.generation])?;
             for (pos,s) in j.playlist.tracks.iter().enumerate(){
-                if s.job.is_some() || s.owned() || s.acquisition=="Exact download unavailable" {
+                if s.job.is_some() || s.owned() || crate::recommendations::terminal_match_status(&s.acquisition) || s.acquisition=="Artist blocked"
+                    || s.acquisition==crate::recommendations::SHARED_LIBRARY_REQUIRED {
                     tx.execute("DELETE FROM rec_requests WHERE owner=? AND generation=? AND position=?",params![owner,j.generation,pos])?;
                 }
             }
@@ -194,7 +319,7 @@ impl Store {
                     "SELECT action,json_extract(data,'$.tracks['||position||']')
                 FROM rec_feedback f JOIN rec_generations g ON f.generation=g.id WHERE f.owner=?",
                 )?;
-                let mut rows = stmt.query([owner])?;
+                let mut rows = stmt.query([&owner])?;
                 while let Some(r) = rows.next()? {
                     let s: Song = serde_json::from_str(&r.get::<_, String>(1)?)?;
                     let action: String = r.get(0)?;
@@ -209,6 +334,30 @@ impl Store {
                         h.blocked_artists.insert(norm(&s.artist));
                     }
                 }
+                let mut stmt = db.prepare("SELECT action,data FROM rec_ratings WHERE owner=?")?;
+                let mut rows = stmt.query([&owner])?;
+                let mut artist_votes = std::collections::HashMap::<String, (usize, usize)>::new();
+                while let Some(row) = rows.next()? {
+                    let action: String = row.get(0)?;
+                    let song: Song = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                    let artist = norm(&song.artist);
+                    let votes = artist_votes.entry(artist.clone()).or_default();
+                    if action == "song" {
+                        votes.0 += 1;
+                        h.blocked.insert(song);
+                    } else {
+                        votes.1 += 1;
+                        h.liked_artists.insert(artist);
+                    }
+                }
+                h.blocked_artists
+                    .extend(
+                        artist_votes
+                            .into_iter()
+                            .filter_map(|(artist, (bad, good))| {
+                                (!artist.is_empty() && bad >= 3 && bad > good).then_some(artist)
+                            }),
+                    );
                 Ok(h)
             })
             .await?
@@ -221,7 +370,7 @@ impl Store {
         at: i64,
     ) -> Result<Pool> {
         self.0.call_raw(move |db| -> Result<Pool>{
-            let mut stmt=db.prepare("SELECT at,data FROM rec_listens WHERE owner=? AND source IN ('player','navidrome',?) ORDER BY at")?;
+            let mut stmt=db.prepare("SELECT at,data FROM rec_listens WHERE owner=? AND source IN ('navidrome',?) ORDER BY at")?;
             let events=stmt.query_map(params![owner,source],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?;
             crate::recommendations::apply_events(&mut pool,events.map(|row| {
                 let (ts,data)=row?;Ok((ts,serde_json::from_str(&data)?))

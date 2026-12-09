@@ -422,6 +422,9 @@ async fn download_track(
         "Track is unavailable"
     );
     let dest = library.destination(album, track, artists, *number)?;
+    let trial = dest
+        .strip_prefix(&library.root)?
+        .starts_with(crate::recommendations::trials::DIR);
     let install_guard = tokio::select! {
         biased;
         _ = cancel.cancelled() => anyhow::bail!("Cancelled"),
@@ -441,7 +444,7 @@ async fn download_track(
             .filter(|path| file_exists(path))
     });
     if let Some(existing) = existing {
-        if recorded.is_none() {
+        if recorded.is_none() && !trial {
             store.remember_install(key, Some(existing)).await?;
         }
         drop(install_guard);
@@ -462,7 +465,9 @@ async fn download_track(
         _ = cancel.cancelled() => anyhow::bail!("Cancelled"),
         installed = library.install(&dest, album, track, artists, *number, control.progress) => installed?,
     };
-    store.remember_install(key, Some(&dest)).await?;
+    if !trial {
+        store.remember_install(key, Some(&dest)).await?;
+    }
     drop(install_guard);
     index.add(&dest, album, track, artists);
     if installed {

@@ -276,19 +276,114 @@ impl Providers {
         out
     }
     pub async fn yt_match(&self, s: &Song) -> Result<Option<Song>> {
-        let query = format!("{} {}", s.artist, s.title);
-        let v = self
-            .cached(format!("yt:search:{query}"), 14 * DAY, async {
+        Ok(self.yt_matches(s).await?.into_iter().next())
+    }
+    pub(super) async fn yt_matches(&self, song: &Song) -> Result<Vec<Song>> {
+        let query = format!("{} {}", song.artist, song.title);
+        let simplified = format!(
+            "{} {}",
+            song.artist,
+            super::matching::query_title(&song.title)
+        );
+        let mut searched = false;
+        let mut candidates = Vec::new();
+        for (filter, query) in [
+            (SearchFilter::Songs, &query),
+            (SearchFilter::Songs, &simplified),
+            (SearchFilter::Videos, &simplified),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            (index != 1 || !query.eq_ignore_ascii_case(&simplified)).then_some(entry)
+        }) {
+            let result = self
+                .cached(format!("yt:recording-v2:{filter:?}:{query}"), DAY, async {
+                    Ok(Value::Array(
+                        YTMusic::new()?
+                            .search(query, Some(filter), None, 16, false)
+                            .await?,
+                    ))
+                })
+                .await;
+            if let Ok(result) = result {
+                searched = true;
+                let results: Vec<_> = rows(&result).iter().filter_map(yt_song).collect();
+                let matches = super::matching::youtube_matches(song, results.clone());
+                if !matches.is_empty() {
+                    return Ok(matches);
+                }
+                candidates.extend(results);
+            }
+        }
+        if valid_mbid(&song.artist_mbid)
+            && let Ok(artist) = self
+                .get(
+                    MB,
+                    &format!("artist/{}", song.artist_mbid),
+                    &[("fmt", "json"), ("inc", "aliases")],
+                )
+                .await
+            && field(&artist, "id") == song.artist_mbid
+        {
+            let mut canonical = song.clone();
+            canonical.artist = field(&artist, "name");
+            let matches = super::matching::youtube_matches(&canonical, candidates);
+            if !matches.is_empty() {
+                return Ok(matches);
+            }
+        }
+        if !song.album.is_empty()
+            && !song.artist.is_empty()
+            && let Ok(matches) = self.yt_release_matches(song).await
+            && !matches.is_empty()
+        {
+            return Ok(matches);
+        }
+        ensure!(searched, "YouTube Music search failed");
+        Ok(Vec::new())
+    }
+
+    async fn yt_release_matches(&self, song: &Song) -> Result<Vec<Song>> {
+        let query = format!("{} {}", song.artist, song.album);
+        let albums = self
+            .cached(format!("yt:recording-release:{query}"), DAY, async {
                 Ok(Value::Array(
                     YTMusic::new()?
-                        .search(&query, Some(SearchFilter::Songs), None, 12, true)
+                        .search(&query, Some(SearchFilter::Albums), None, 12, false)
                         .await?,
                 ))
             })
             .await?;
-        let mut found = rows(&v).iter().filter_map(yt_song).filter(|r| r.matches(s));
-        let first = found.next();
-        Ok(first.filter(|_| found.next().is_none()))
+        let mut tracks = Vec::new();
+        for id in rows(&albums)
+            .iter()
+            .filter(|album| {
+                norm(&field(album, "title")) == norm(&song.album)
+                    && rows(&album["artists"])
+                        .iter()
+                        .any(|artist| norm(&field(artist, "name")) == norm(&song.artist))
+            })
+            .filter_map(|album| album["browseId"].as_str())
+            .filter(|id| crate::catalog::source::album(id))
+            .take(2)
+        {
+            let release = self
+                .cached(format!("yt:recording-release-id:{id}"), DAY, async {
+                    Ok(Value::Object(YTMusic::new()?.get_album(id).await?))
+                })
+                .await?;
+            tracks.extend(
+                rows(&release["tracks"])
+                    .iter()
+                    .filter_map(yt_song)
+                    .map(|mut track| {
+                        track.album = field(&release, "title");
+                        track
+                    }),
+            );
+        }
+        Ok(super::matching::youtube_matches(song, tracks))
     }
     pub async fn artist_seed(&self, id: u64) -> Result<Option<Song>> {
         let v = self
@@ -737,7 +832,11 @@ fn yt_song(v: &Value) -> Option<Song> {
         .collect::<Vec<_>>()
         .join(", ");
     let title = field(v, "title");
-    if !crate::catalog::source::video(&video) || artist.is_empty() || title.is_empty() {
+    if !crate::catalog::source::video(&video)
+        || artist.is_empty()
+        || title.is_empty()
+        || v["isAvailable"].as_bool() == Some(false)
+    {
         return None;
     }
     Some(Song {
@@ -749,12 +848,17 @@ fn yt_song(v: &Value) -> Option<Song> {
         album: field(&v["album"], "name"),
         duration: v["duration_seconds"]
             .as_u64()
+            .or_else(|| v["duration_seconds"].as_str()?.parse().ok())
+            .or_else(|| v["lengthSeconds"].as_u64())
             .or_else(|| v["lengthSeconds"].as_str()?.parse().ok())
             .or_else(|| {
                 v["length"]
-                    .as_str()?
+                    .as_str()
+                    .or_else(|| v["duration"].as_str())?
                     .split(':')
-                    .try_fold(0u64, |n, x| Some(n * 60 + x.parse::<u64>().ok()?))
+                    .try_fold(0u64, |n, x| {
+                        n.checked_mul(60)?.checked_add(x.parse::<u64>().ok()?)
+                    })
             })
             .unwrap_or(0),
         art: artwork(v),

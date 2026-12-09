@@ -35,7 +35,7 @@ pub(super) async fn discover(
             let j = app.store.rec_job(owner.clone(), k).await?;
             sections.push((k, j, c.disabled.contains(k.key())))
         }
-        Ok(sections)
+        Ok((sections, c))
     }
     .await;
     let notice = match query.notice.as_deref() {
@@ -43,7 +43,7 @@ pub(super) async fn discover(
         Some("acquire") => Some("Acquisition requested."),
         _ => None,
     };
-    let sections = match result {
+    let (sections, config) = match result {
         Ok(v) => v,
         Err(e) => return internal_error(e, t),
     };
@@ -51,7 +51,7 @@ pub(super) async fn discover(
         .with(|| {
             let mut sections = sections
                 .into_iter()
-                .map(|(k, j, disabled)| playlist(k, j, disabled));
+                .map(|(k, j, disabled)| playlist(k, j, disabled, &config));
             let weekly = sections.next();
             let rediscover = sections.by_ref().take(3).collect_view();
             let gems = sections.next();
@@ -76,20 +76,32 @@ pub(super) async fn discover(
         })
         .into_response()
 }
-fn playlist(k: Kind, j: Job, disabled: bool) -> impl IntoView {
-    let count = j.playlist.tracks.len();
+fn playlist(k: Kind, j: Job, disabled: bool, config: &Config) -> impl IntoView + use<> {
+    let tracks: Vec<_> = j
+        .playlist
+        .tracks
+        .into_iter()
+        .enumerate()
+        .filter(|(_, song)| !config.artist_blacklisted(&song.artist))
+        .collect();
+    let count = tracks.len();
     let id = j.generation;
     let action = format!("/discover/{}/generate", k.key());
     let updated = (j.updated > 0).then(|| format!("Updated {}", date(j.updated)));
-    let due = if disabled {
+    let due: String = if disabled {
         "Scheduled updates off".into()
-    } else if j.due > 0 {
-        format!("Next update {}", date(j.due))
     } else {
         "First generation pending".into()
     };
-    let busy = matches!(j.status.as_str(), "Generating" | "Queued");
-    let cover = j.playlist.tracks.iter().find_map(track_art);
+    let refresh = (!disabled && j.due > 0)
+        .then(|| chrono::DateTime::from_timestamp(j.due, 0))
+        .flatten()
+        .map(|time| (time.to_rfc3339(), date(j.due)));
+    let busy = matches!(
+        j.status.as_str(),
+        "Generating" | "Queued" | "Preparing downloads"
+    );
+    let cover = tracks.iter().find_map(|(_, song)| track_art(song));
     let contents = if count == 0 {
         let text = if id == 0 {
             "Your first playlist will appear here."
@@ -100,11 +112,8 @@ fn playlist(k: Kind, j: Job, disabled: bool) -> impl IntoView {
         };
         view! {<p>{text}</p>}.into_any()
     } else {
-        let tracks = j
-            .playlist
-            .tracks
+        let tracks = tracks
             .into_iter()
-            .enumerate()
             .map(|(i, s)| track(k, id, i, s))
             .collect_view();
         view!{<details><summary>"View tracks"</summary><ol class="discover-tracks" data-player-queue="">{tracks}</ol></details>}.into_any()
@@ -115,11 +124,14 @@ fn playlist(k: Kind, j: Job, disabled: bool) -> impl IntoView {
         view! {<h3>{k.name()}</h3>}.into_any()
     };
     view! {
-        <section class="discover-playlist ak-stack">
+        <section class="discover-playlist ak-stack" id=k.key()>
             <header class="discover-heading">
                 {cover.map(|url|view!{<img src=url alt="" width="80" height="80" loading="lazy"/>})}
                 <div>{heading}<p>{k.description()}</p>
-                    <small>{format!("{count} tracks · {due}")}{updated.map(|u|format!(" · {u}"))}</small>
+                    <small>{format!("{count} tracks · ")}{match refresh {
+                        Some((iso, date)) => view!{<time datetime=iso data-rec-refresh="" title=date.clone()>{format!("Next refresh {date}")}</time>}.into_any(),
+                        None => due.into_any(),
+                    }}{updated.map(|u|format!(" · {u}"))}</small>
                 </div>
             </header>
             {(!j.playlist.period.is_empty()).then(||view!{<p>{format!("Listening period · {}",j.playlist.period)}</p>})}
@@ -153,13 +165,22 @@ fn track_art(s: &Song) -> Option<String> {
 fn track(k: Kind, id: i64, i: usize, s: Song) -> impl IntoView {
     let url = (!s.local.is_empty()).then(|| s.local.clone());
     let art = track_art(&s);
-    let status = if !s.acquisition.is_empty() {
+    let status = if s.temporary && s.owned() {
+        "Temporary trial".into()
+    } else if !s.acquisition.is_empty() {
         s.acquisition.clone()
     } else if s.owned() {
         "In library".into()
     } else {
         "Recommendation only".into()
     };
+    let rating = (s.rating > 0 || s.favourite).then(|| {
+        if s.favourite {
+            " · Favourited in Navidrome".to_owned()
+        } else {
+            format!(" · {} stars in Navidrome", s.rating)
+        }
+    });
     let sources = s.sources.iter().cloned().collect::<Vec<_>>().join(", ");
     let reasons = s.reasons.iter().cloned().collect::<Vec<_>>().join(" ");
     let can_acquire = k.external()
@@ -186,7 +207,7 @@ fn track(k: Kind, id: i64, i: usize, s: Song) -> impl IntoView {
                 url=url mime=mime thumbnail=art/>
             <div class="library-song-info">
                 <strong>{s.title}</strong><span>{credit}</span><small>{reasons}</small>
-                <small>{status}{(!sources.is_empty()).then(||format!(" · {sources}"))}</small>
+                <small>{status}{rating}{(!sources.is_empty()).then(||format!(" · {sources}"))}</small>
                 <details>
                     <summary>"Track actions"</summary>
                     <form method="post" action=format!("/discover/{}/{id}/{i}",k.key()) class="discover-actions">
@@ -283,7 +304,9 @@ pub(super) async fn settings(State(app): State<App>, headers: HeaderMap) -> Resp
     let watches = sidebar_watches(&app.store).await;
     Owner::new().with(||settings_page(theme(&headers),"recommendations",watches.as_deref(),view!{<Section title="Recommendations" class="settings-panel"><form class="ak-stack discover-settings" action="/settings/recommendations" method="post"><fieldset><legend>"Providers"</legend>{check("deezer","Deezer",c.deezer)}{check("youtube","YouTube Music",c.youtube)}{check("listenbrainz","ListenBrainz",c.listenbrainz)}{check("musicbrainz","MusicBrainz metadata",c.musicbrainz)}<label>"ListenBrainz username"<input class="ak-input" name="username" maxlength="64" value=c.username/></label></fieldset>
  <fieldset><legend>"Weekly playlists"</legend>{KINDS.map(|k|view!{<div>{check(k.key(),k.name(),!c.disabled.contains(k.key()))}<label>"Tracks"<input class="ak-input" type="number" required name=format!("size_{}",k.key()) min="1" max="100" value=c.sizes[k.key()]/></label></div>}).collect_view()}</fieldset>
- <fieldset><legend>"Schedule"</legend>{number("days","Refresh interval in days (7 runs on Mondays)",c.days,1,90)}{number("hour","Hour in server timezone",c.hour,0,23)}{check("acquire","Automatically acquire missing discovery tracks",c.acquire)}</fieldset>
+ <fieldset><legend>"Schedule"</legend>{number("days","Refresh interval in days (7 runs on Mondays)",c.days,1,90)}{number("hour","Hour in server timezone",c.hour,0,23)}{check("acquire","Download missing recommendations as temporary tracks",c.acquire)}</fieldset>
+ <fieldset><legend>"Navidrome ratings"</legend>{number("discard_rating","Discard temporary tracks rated at or below",c.discard_rating.into(),0,4)}{number("keep_rating","Keep temporary tracks rated at or above",c.keep_rating.into(),1,5)}<p>"Favourites are always kept. Unrated tracks stay temporary."</p></fieldset>
+ <fieldset><legend>"Artist blacklist"</legend><label for="artist-blacklist">"Artists to block, one per line"<textarea id="artist-blacklist" class="ak-input" name="artist_blacklist" rows="4" maxlength="8192">{c.artist_blacklist.iter().filter(|name| norm(name) != norm(PERMANENTLY_BLOCKED_ARTIST)).cloned().collect::<Vec<_>>().join("\n")}</textarea></label></fieldset>
  <details><summary>"Ranking and eligibility"</summary><fieldset><legend>"Track selection"</legend>{number("cooldown","Discovery cooldown in days",c.cooldown,0,365)}{number("diversity","Maximum tracks per artist",c.diversity as i64,1,100)}{number("forgotten_days","Forgotten Favourites minimum days since play",c.forgotten_days,1,3650)}{number("forgotten_plays","Forgotten Favourites minimum plays",c.forgotten_plays.into(),1,1000)}{number("library_days","Overlooked tracks minimum days since play",c.library_days,1,3650)}{number("library_plays","Overlooked tracks maximum plays",c.library_plays.into(),0,100)}{number("obscurity","Hidden Gems obscurity weight (%)",c.obscurity.into(),0,100)}</fieldset></details><button class="ak-button">"Save recommendation settings"</button></form>
  <details><summary>"Import historical listens"</summary><form method="post" action="/settings/recommendations/history" enctype="multipart/form-data" class="ak-stack"><label>"Listening months from your ListenBrainz export (.jsonl)"<input type="file" name="months" accept=".jsonl" multiple required/></label><p>"Select files from the listens folder of your extracted export. Importing a month again skips existing events."</p><button class="ak-button">"Import listening history"</button></form></details></Section>})).into_response()
 }
@@ -299,6 +322,15 @@ fn config(f: HashMap<String, String>) -> Result<Config> {
     c.musicbrainz = f.contains_key("musicbrainz");
     c.listenbrainz = f.contains_key("listenbrainz");
     c.acquire = f.contains_key("acquire");
+    if let Some(artists) = f.get("artist_blacklist") {
+        ensure!(artists.len() <= 32768, "Artist blacklist is too long");
+        c.artist_blacklist = artists
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && norm(name) != norm(PERMANENTLY_BLOCKED_ARTIST))
+            .map(str::to_owned)
+            .collect();
+    }
     c.username = f
         .get("username")
         .map(|s| s.trim().to_owned())
@@ -325,6 +357,12 @@ fn config(f: HashMap<String, String>) -> Result<Config> {
     c.library_days = n("library_days", 1, 3650)?;
     c.library_plays = n("library_plays", 0, 100)? as u32;
     c.obscurity = n("obscurity", 0, 100)? as u32;
+    c.discard_rating = n("discard_rating", 0, 4)? as u8;
+    c.keep_rating = n("keep_rating", 1, 5)? as u8;
+    ensure!(
+        c.discard_rating < c.keep_rating,
+        "The keep rating must be above the discard rating."
+    );
     Ok(c)
 }
 pub(super) async fn save(
@@ -433,7 +471,8 @@ pub(super) async fn similar(
         .rec_config(scope(app).await)
         .await
         .unwrap_or_default();
-    let artists = app.providers.related(&c, seed, channel, dz).await;
+    let mut artists = app.providers.related(&c, seed, channel, dz).await;
+    artists.retain(|artist| !c.artist_blacklisted(&artist.name));
     let inv = app.usage.snapshot().await.ok();
     let watches = app.store.watches().await.unwrap_or_default();
     let mut cards = vec![];

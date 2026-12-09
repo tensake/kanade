@@ -71,6 +71,23 @@ function bindPage(signal) {
     if (document.querySelector("[data-rec-pending]")) {
         setTimeout(() => window.dispatchEvent(new Event("audio-audit:refresh-view")), 5000);
     }
+    const refreshTimes = document.querySelectorAll("[data-rec-refresh]");
+    if (refreshTimes.length && globalThis.Temporal?.Instant && Intl.DurationFormat) {
+        const refreshCountdowns = () => {
+            if (document.hidden) return;
+            const now = Temporal.Now.instant().toZonedDateTimeISO("UTC");
+            for (const time of refreshTimes) {
+                const end = Temporal.Instant.from(time.dateTime).toZonedDateTimeISO("UTC");
+                const left = now.until(end, { largestUnit: "day", smallestUnit: "minute", roundingMode: "ceil" });
+                time.textContent = left.sign > 0
+                    ? `Refresh in ${left.toLocaleString(undefined, { style: "short" })}`
+                    : "Refresh due";
+            }
+        };
+        refreshCountdowns();
+        listen(document, "visibilitychange", refreshCountdowns);
+        setInterval(refreshCountdowns, 30000);
+    }
     const related = document.querySelector("[data-related-artists]");
     if (related) {
         fetch(related.dataset.relatedArtists, { signal, headers: { Accept: "text/html" } })
@@ -1100,7 +1117,7 @@ function watchTaskActivity() {
                     : run.total > 0 ? Math.min(100, Math.round(run.count / run.total * 100)) : null,
             }));
             const downloads = activity.downloads.filter(run => run.cancel_id != null).map(({ task }) => task);
-            renderTasks([...doctor, ...downloads, ...(activity.watcher ? [activity.watcher] : [])]);
+            renderTasks([...doctor, ...downloads, ...(activity.watcher ? [activity.watcher] : []), ...(activity.recommendations ?? [])]);
             window.dispatchEvent(new Event("doctor-runs-updated"));
             window.dispatchEvent(new Event("task-activity-updated"));
         } catch {
@@ -1108,6 +1125,7 @@ function watchTaskActivity() {
         } finally {
             refreshing = false;
             const active = latestActivity?.watcher || latestActivity?.downloads.some(run => run.cancel_id != null)
+                || latestActivity?.recommendations?.length
                 || latestDoctorRuns?.some(run => run.phase !== "review");
             schedule(requestedRevision !== revision ? 0 : active ? 1000 : 3000);
         }

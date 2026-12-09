@@ -367,6 +367,18 @@ impl Store {
                 tx.pragma_update(None, "user_version", 16)?;
             }
             if version < 17 { recommendations::migrate(&tx)?; tx.pragma_update(None,"user_version",17)?; }
+            if version < 18 {
+                recommendations::migrate_trials(&tx)?;
+                tx.pragma_update(None, "user_version", 18)?;
+            }
+            if version < 19 {
+                tx.execute(
+                    "UPDATE rec_generations SET data=replace(data, ?1, ?2)
+                     WHERE id IN (SELECT generation FROM rec_jobs)",
+                    [r#""acquisition":"Exact download unavailable""#, r#""acquisition":"Pending""#],
+                )?;
+                tx.pragma_update(None, "user_version", 19)?;
+            }
             tx.execute("DELETE FROM account_sessions WHERE recovery=1 OR expires_at<=unixepoch()", [])?;
             tx.execute("UPDATE watches SET manual_scan=1 WHERE manual_scan>1", [])?;
             tx.commit()?;

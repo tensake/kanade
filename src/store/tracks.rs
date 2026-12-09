@@ -14,7 +14,7 @@ use super::{Store, Watch};
 pub(crate) const AUTOMATIC_QUEUED: i64 = 3;
 pub(crate) const AUTOMATIC_DOWNLOADING: i64 = 4;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct DownloadTrack {
     pub album: Album,
     pub track: Track,

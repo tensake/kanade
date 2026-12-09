@@ -66,10 +66,13 @@ pub(crate) struct Preview {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct PlannedTrack {
     key: String,
     pub item: DownloadTrack,
     pub existing: bool,
+    pub existing_path: Option<std::path::PathBuf>,
+    pub layout: Option<String>,
 }
 
 struct Run {
@@ -77,6 +80,8 @@ struct Run {
     preview: Option<Arc<Preview>>,
     cancel: CancellationToken,
     active: bool,
+    playlist: Option<String>,
+    results: Vec<&'static str>,
 }
 
 #[derive(serde::Serialize)]
@@ -126,12 +131,77 @@ impl DirectDownloads {
             created.elapsed() < PREVIEW_TTL,
             "The preview expired. Look up the link again."
         );
+        self.queue(&mut jobs, id, preview, None);
+        Ok(())
+    }
+
+    pub async fn prepare_trial(&self, video: &str, library: &Library) -> Result<Preview> {
+        let _permit = self.0.lookups.acquire().await?;
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            plan(
+                &format!("https://music.youtube.com/watch?v={video}"),
+                library,
+            ),
+        )
+        .await
+        .context("YouTube Music took too long to respond")?
+    }
+
+    pub fn playlist_active(&self, playlist: &str) -> bool {
+        self.0
+            .jobs
+            .lock()
+            .expect("direct downloads")
+            .runs
+            .values()
+            .any(|run| run.active && run.playlist.as_deref() == Some(playlist))
+    }
+
+    pub fn queue_playlist(
+        &self,
+        playlist: String,
+        title: String,
+        settings: DownloadSettings,
+        tracks: Vec<PlannedTrack>,
+    ) -> Result<u64> {
+        let mut jobs = self.0.jobs.lock().expect("direct downloads");
+        ensure!(!tracks.is_empty(), "No tracks to download");
+        ensure!(jobs.queue.len() < MAX_PENDING, "The download queue is full");
+        ensure!(
+            !jobs
+                .runs
+                .values()
+                .any(|run| run.active && run.playlist.as_deref() == Some(&playlist)),
+            "Playlist is already downloading"
+        );
+        jobs.next += 1;
+        let id = jobs.next;
+        self.queue(
+            &mut jobs,
+            id,
+            Arc::new(Preview {
+                title,
+                settings,
+                tracks,
+                warnings: vec![],
+            }),
+            Some(playlist),
+        );
+        Ok(id)
+    }
+
+    fn queue(&self, jobs: &mut Jobs, id: u64, preview: Arc<Preview>, playlist: Option<String>) {
         jobs.runs.insert(
             id,
             Run {
                 state: TaskStatus {
                     id: format!("download:{id}"),
-                    kind: "download",
+                    kind: if playlist.is_some() {
+                        "recommendation-download"
+                    } else {
+                        "download"
+                    },
                     title: preview.title.clone(),
                     href: "/direct-download#download-activity".into(),
                     status: "Queued",
@@ -143,11 +213,22 @@ impl DirectDownloads {
                 preview: Some(preview),
                 cancel: CancellationToken::new(),
                 active: true,
+                playlist,
+                results: Vec::new(),
             },
         );
         jobs.queue.push_back(id);
         self.0.wake.notify_one();
-        Ok(())
+    }
+
+    pub fn track_status(&self, id: u64, track: Option<usize>) -> Option<&'static str> {
+        let jobs = self.0.jobs.lock().expect("direct downloads");
+        let run = jobs.runs.get(&id)?;
+        Some(match track {
+            Some(track) if track < run.results.len() => run.results[track],
+            Some(track) if run.active && track > run.results.len() => "Queued",
+            _ => run.state.status,
+        })
     }
 
     pub fn cancel(&self, id: u64) -> bool {
@@ -259,10 +340,16 @@ impl DirectDownloads {
                 run.state.detail = Some(entry.item.track.title.clone());
                 run.state.fraction = None;
             }
-            match download_track(
+            let mut track_library = library.clone();
+            if let Some(layout) = &entry.layout {
+                let mut settings = preview.settings.clone();
+                settings.layout.clone_from(layout);
+                track_library.configure(settings);
+            }
+            let status = match download_track(
                 store,
                 catalog,
-                library,
+                &track_library,
                 &mut index,
                 &entry.key,
                 &entry.item,
@@ -284,16 +371,22 @@ impl DirectDownloads {
             )
             .await
             {
-                Ok(true) => installed += 1,
-                Ok(false) => existing += 1,
+                Ok(was_installed) => {
+                    installed += usize::from(was_installed);
+                    existing += usize::from(!was_installed);
+                    "Complete"
+                }
                 Err(_) if cancel.is_cancelled() => break,
                 Err(error) => {
                     failed += 1;
                     first_error.get_or_insert_with(|| super::download_error(&error));
+                    "Failed"
                 }
-            }
+            };
             let mut jobs = self.0.jobs.lock().expect("direct downloads");
-            let state = &mut jobs.runs.get_mut(&id).expect("active download").state;
+            let run = jobs.runs.get_mut(&id).expect("active download");
+            run.results.push(status);
+            let state = &mut run.state;
             state.done = done + 1;
             state.fraction = None;
         }
@@ -464,11 +557,15 @@ async fn plan(input: &str, library: &Library) -> Result<Preview> {
             continue;
         }
         let dest = library.destination(&item.album, &item.track, &item.artists, item.number)?;
-        let existing = index.exists(&dest, &item.album, &item.track, &item.artists);
+        let existing_path = index
+            .existing_file(&dest, &item.album, &item.track, &item.artists)
+            .map(std::path::Path::to_owned);
         tracks.push(PlannedTrack {
             key,
             item,
-            existing,
+            existing: existing_path.is_some(),
+            existing_path,
+            layout: None,
         });
     }
     if unavailable > 0 {
@@ -491,8 +588,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recommendation_tracks_share_one_playlist_task_and_keep_individual_results() -> Result<()> {
+        let direct = DirectDownloads::default();
+        let item: DownloadTrack = serde_json::from_value(serde_json::json!({
+            "album":{"title":"Record","artists":[{"name":"Band"}],"tracks":[]},
+            "track":{"title":"Song","video":"abcdefghijk","artists":[{"name":"Band"}],"available":true,"duration":180},
+            "artists":[{"name":"Band"}],"number":1
+        }))?;
+        let track = PlannedTrack {
+            key: "track".into(),
+            item,
+            existing: false,
+            existing_path: None,
+            layout: None,
+        };
+        let settings = DownloadSettings::new("mp3", "{song}".into())?;
+        let id = direct.queue_playlist(
+            "weekly".into(),
+            "Discover Weekly · Downloads".into(),
+            settings.clone(),
+            vec![track.clone(), track.clone()],
+        )?;
+        assert!(
+            direct
+                .queue_playlist("weekly".into(), "Weekly".into(), settings, vec![track])
+                .is_err()
+        );
+        let activity = direct.activity();
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].task.kind, "recommendation-download");
+        assert_eq!(activity[0].task.total, 2);
+        direct
+            .0
+            .jobs
+            .lock()
+            .unwrap()
+            .runs
+            .get_mut(&id)
+            .unwrap()
+            .results
+            .push("Complete");
+        assert_eq!(direct.track_status(id, Some(0)), Some("Complete"));
+        assert!(direct.cancel(id));
+        assert_eq!(direct.track_status(id, Some(0)), Some("Complete"));
+        assert_eq!(direct.track_status(id, Some(1)), Some("Cancelled"));
+        Ok(())
+    }
+
+    #[test]
     fn recommendation_confirmation_requires_one_verified_recording() -> Result<()> {
-        use crate::recommendations::{confirm_recording, model::Song};
+        use crate::recommendations::{model::Song, verify_recording};
         let direct = DirectDownloads::default();
         let item: DownloadTrack = serde_json::from_value(serde_json::json!({
             "album":{"title":"Record","artists":[{"name":"Band"}],"tracks":[]},
@@ -506,6 +651,8 @@ mod tests {
                 key: "recording".into(),
                 item,
                 existing: false,
+                existing_path: None,
+                layout: None,
             }],
             warnings: vec![],
         });
@@ -522,13 +669,11 @@ mod tests {
             duration: 180,
             ..Default::default()
         };
-        assert!(confirm_recording(&direct, 2, &preview, &song, "abcdefghijk").is_err());
+        assert!(verify_recording(&preview, &song, "abcdefghijk").is_err());
         assert!(direct.activity().is_empty());
         song.title = "Song".into();
-        assert_eq!(
-            confirm_recording(&direct, 2, &preview, &song, "abcdefghijk")?,
-            2
-        );
+        verify_recording(&preview, &song, "abcdefghijk")?;
+        direct.confirm(2)?;
         assert_eq!(direct.activity()[0].task.status, "Queued");
         Ok(())
     }
