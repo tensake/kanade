@@ -119,60 +119,160 @@ pub(super) async fn detail(
             Some(source) => view! { <Link href=source.url() class="watch-hero-title">{name}</Link> }.into_any(),
             None => name.into_any(),
         };
-        let metrics_url = metrics.is_none().then(|| format!("/watches/{id}/artist-metrics"));
+        let metrics_url = (artist && !tracks.is_empty() && metrics.is_none()).then(|| format!("/watches/{id}/artist-metrics"));
         let kind = source.as_ref().map_or("Album", |source| watch_kind(Some(source)));
-        let artwork = watch.artwork.clone().or_else(|| tracks.iter().find_map(|(track, _, _)| track.cover.clone()));
+        let artwork = watch.artwork.clone().or_else(|| tracks.iter().find_map(|(track, _, _)| track.cover.clone()))
+            .or_else(|| (!artist).then(|| tracks.iter().find_map(|(track, _, _)| track.video.as_deref().and_then(player::video_thumbnail))).flatten());
         let empty = tracks.is_empty();
         let can_download = tracks.iter().any(|(_, status, _)| status.downloadable);
         let catalog = if empty {
             view! {
                 <Section title="Songs" flush=true>
-                    <EmptyState title="No tracks yet" description="Tracks will appear after Librarian scans this watch." />
+                    <EmptyState title="No tracks yet" description="Tracks will appear after kanade scans this watch." />
                 </Section>
             }.into_any()
         } else if artist {
             artist_catalog(id, &tracks, &annotations).into_any()
         } else {
             let rows = track_rows(id, &tracks, TrackListKind::Release, &annotations);
-            view! { <Section title="Songs" flush=true>{rows}</Section> }.into_any()
+            songs_section(rows).into_any()
         };
-        page(theme, "Watch details", NavPage::Watch(id), watches.as_deref(), view! {
-            <main class="app-main watch-detail">
-                <header class="watch-hero" data-kind=kind>
-                    {artwork.map(|url| view! {
-                        <img class="watch-hero-image" src=url alt="" width="1200" height="600"
-                            fetchpriority="high" referrerpolicy="no-referrer" />
-                    })}
-                    <div class="watch-hero-content">
-                        <h1>{title}</h1>
-                        {artist.then(|| view! {
-                            <div class="watch-metrics-slot"
-                                data-artist-metrics=metrics_url>
-                                {metrics.map(metrics_view)}
-                            </div>
-                        })}
-                        <div class="watch-hero-actions">
-                            <form method="get" action="/doctor">
-                                <input type="hidden" name="scope" value=id.to_string() />
-                                <Button kind=ButtonType::Submit icon=icon(DOCTOR)>"Run Doctor"</Button>
-                            </form>
-                            <form method="post" action=format!("/watches/{id}/tracks/download")>
+        let metadata = artist.then(|| view! {
+            <div class="watch-metrics-slot" data-artist-metrics=metrics_url>{metrics.map(metrics_view)}</div>
+        });
+        let actions = view! {
+                            {if empty && (watch.preview || (artist && watch.source_name.is_none())) {
+                                let busy = watch.phase == "running" || watch.status == "Fetch queued";
+                                let status = if busy || watch.preview { watch.status.clone() } else { String::new() };
+                                fetch_action(format!("/watches/{id}/fetch"), "Fetch information", busy, status, ButtonVariant::Primary).into_any()
+                            } else {
+                                view! {<form method="get" action="/doctor">
+                                    <input type="hidden" name="scope" value=id.to_string() />
+                                    <Button kind=ButtonType::Submit icon=icon(DOCTOR)>"Run Doctor"</Button>
+                                </form>}.into_any()
+                            }}
+                            <form method="post" hidden=empty action=format!("/watches/{id}/tracks/download")>
                                 <Button kind=ButtonType::Submit disabled=!can_download class="watch-download-all"
                                     icon=icon(DOWNLOAD)>"Download All"</Button>
                             </form>
-                            <EditTrigger id=id name=edit_name detail=true />
-                        </div>
-                    </div>
-                </header>
-                <EditDialog watch=watch detail=true />
+                            {if watch.preview && !empty {
+                                let pending = watch.phase == "running" || watch.status == "Fetch queued";
+                                view! {
+                                {fetch_action(format!("/watches/{id}/fetch"), "Refresh information", pending, watch.status.clone(), ButtonVariant::Outline)}
+                                <form method="post" action="/add">
+                                    <input type="hidden" name="url" value=watch.url.clone() />
+                                    <input type="hidden" name="label" value=edit_name />
+                                    <input type="hidden" name="enabled" value="on" />
+                                    <input type="hidden" name="new_only" value="on" />
+                                    <Button kind=ButtonType::Submit>"Watch"</Button>
+                                </form>}.into_any()
+                            } else if !watch.preview {
+                                view! {<EditTrigger id=id name=edit_name detail=true />}.into_any()
+                            } else { ().into_any() }}
+        };
+        page(theme, "Watch details", NavPage::Watch(id), watches.as_deref(), view! {
+            <main class="app-main watch-detail">
+                {catalog_hero(title, kind, artwork, metadata, actions)}
+                {(!watch.preview).then(|| view! {<EditDialog watch=watch detail=true />})}
                 <div class="watch-catalog" data-track-list=format!("/watches/{id}/tracks")>
                     <sidebar::TaskActivity scope="watcher" />
                     {catalog}
-                    {artist.then(||view!{<section class="discover-playlist" data-related-artists=format!("/watches/{id}/related")><h2>"Similar Artists"</h2><a href=format!("/watches/{id}/related")>"View related artists"</a></section>})}
                 </div>
             </main>
         }).into_response()
     })
+}
+
+pub(super) fn songs_section(rows: impl IntoView + 'static) -> impl IntoView {
+    view! { <Section title="Songs" flush=true>{rows}</Section> }
+}
+
+pub(super) fn fetch_button(action: String, busy: Option<String>) -> impl IntoView {
+    fetch_action(
+        action,
+        "Fetch information",
+        busy.is_some(),
+        busy.unwrap_or_default(),
+        ButtonVariant::Primary,
+    )
+}
+
+fn fetch_action(
+    action: String,
+    label: &'static str,
+    pending: bool,
+    status: String,
+    variant: ButtonVariant,
+) -> impl IntoView {
+    view! {
+        <form method="post" action=action data-rec-pending=pending.then_some("")>
+            <Button variant=variant kind=ButtonType::Submit disabled=pending>{label}</Button>
+            {(!status.is_empty()).then(|| view! {<span role="status">{status}</span>})}
+        </form>
+    }
+}
+
+pub(super) async fn fetch_preview(
+    State(app): State<App>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    if !same_site(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result: anyhow::Result<_> = async {
+        let Some(watch) = app.store.watch(id).await? else {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        };
+        if watch.preview {
+            app.store
+                .fetch_preview(watch.url, watch.label, watch.artwork)
+                .await?;
+        } else {
+            app.store.rescan(id).await?;
+        }
+        app.wake.notify_one();
+        Ok(Redirect::to(&format!("/watches/{id}")).into_response())
+    }
+    .await;
+    result.unwrap_or_else(|error| internal_error(error, theme(&headers)))
+}
+
+pub(super) fn collection_detail(
+    title: String,
+    kind: &'static str,
+    artwork: Option<String>,
+    actions: impl IntoView + 'static,
+    contents: impl IntoView + 'static,
+) -> impl IntoView {
+    view! {
+        <main class="app-main watch-detail">
+            {catalog_hero(title, kind, artwork, (), actions)}
+            <div class="watch-catalog">{contents}</div>
+        </main>
+    }
+}
+
+fn catalog_hero(
+    title: impl IntoView + 'static,
+    kind: &'static str,
+    artwork: Option<String>,
+    metadata: impl IntoView + 'static,
+    actions: impl IntoView + 'static,
+) -> impl IntoView {
+    view! {
+        <header class="watch-hero" data-kind=kind>
+            {artwork.map(|url| view! {
+                <img class="watch-hero-image" data-song-artwork="" src=url alt="" width="1200" height="600"
+                    fetchpriority="high" referrerpolicy="no-referrer" />
+            })}
+            <div class="watch-hero-content">
+                <h1>{title}</h1>
+                {metadata}
+                <div class="watch-hero-actions">{actions}</div>
+            </div>
+        </header>
+    }
 }
 
 async fn cached_metrics(store: &Store, url: String) -> Option<ArtistMetrics> {
@@ -357,7 +457,8 @@ fn track_rows<'a>(
                 <li class="track-row" data-song-entry="" id=anchor tabindex=(kind == TrackListKind::ShortReleases).then_some("-1") data-track-id=track_id.to_string() data-track-catalog=catalog>
                     <player::TrackCover title=play_title artist=track.artist.clone().unwrap_or_default()
                         album=track.album.clone()
-                        url=status.playback.clone() mime=status.mime thumbnail=track.thumbnail.clone() />
+                        url=status.playback.clone() mime=status.mime thumbnail=track.thumbnail.clone()
+                        video_artwork=track.video.as_deref().and_then(player::video_thumbnail) />
                     <span class="track-title" title=title.clone()>{title.clone()}</span>
                     <span class="track-artist" title=track.artist.clone()>{track.artist.clone()}</span>
                     {show_release.then(|| view! { <span class="track-album" title=track.album.clone()>{track.album.clone()}</span> })}
@@ -489,7 +590,7 @@ fn artist_catalog(
         let fallback = playback.as_deref().and_then(crate::worker::playback::artwork_url);
         let local_artwork = artwork.is_none().then_some("");
         let artwork_fallback = artwork.as_ref().and(fallback.clone());
-        let artwork = artwork.or(fallback);
+        let artwork = artwork.or(fallback).or_else(|| first.video.as_deref().and_then(player::video_thumbnail));
         view! {
                 <a class="release-card" href=playback data-release-track-ids=track_ids
                     data-play-track="" data-title=title.clone() data-artist=artist data-album=first.album.clone()
@@ -497,7 +598,7 @@ fn artist_catalog(
                     aria-disabled=playable.is_none().then_some("true")>
                     <span class="track-thumbnail">
                         {artwork.map(|url| view! {
-                            <img data-song-artwork="" data-artwork-fallback=artwork_fallback
+                            <img data-song-artwork="" data-artwork-fallback=artwork_fallback data-video-artwork=first.video.as_deref().and_then(player::video_thumbnail)
                                 data-local-artwork=local_artwork src=url alt="" width="192" height="192"
                                 loading="lazy" referrerpolicy="no-referrer" />
                         })}
@@ -544,6 +645,7 @@ fn artist_catalog(
                 {short_tracks}
             </Section>
         })}
+        <div data-related-artists=format!("/watches/{id}/related")></div>
         {(!albums.is_empty()).then(|| view! {
             <Section title="Albums" flush=true><div class="release-groups">{album_tracks}</div></Section>
         })}

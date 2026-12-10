@@ -69,7 +69,7 @@ jobs:
             target: aarch64-pc-windows-msvc
     env:
       TARGET: ${{ matrix.target }}
-      ARCHIVE: audio-audit-${{ inputs.tag || github.ref_name }}-${{ matrix.platform }}
+      ARCHIVE: kanade-${{ inputs.tag || github.ref_name }}-${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -92,32 +92,32 @@ jobs:
       - name: Test and package Linux executable
         if: runner.os == 'Linux'
         run: |
-          binary="target/$TARGET/compact/audio-audit"
-          export DATA_DIR="$RUNNER_TEMP/audio-audit-data"
-          export MUSIC_DIR="$RUNNER_TEMP/audio-audit-music"
+          binary="target/$TARGET/compact/kanade"
+          export DATA_DIR="$RUNNER_TEMP/kanade-data"
+          export MUSIC_DIR="$RUNNER_TEMP/kanade-music"
           export LISTEN_ADDR=127.0.0.1:8080
-          "$binary" > "$RUNNER_TEMP/audio-audit.log" 2>&1 &
+          "$binary" > "$RUNNER_TEMP/kanade.log" 2>&1 &
           server=$!
-          trap 'kill "$server" 2>/dev/null || true; cat "$RUNNER_TEMP/audio-audit.log"' EXIT
+          trap 'kill "$server" 2>/dev/null || true; cat "$RUNNER_TEMP/kanade.log"' EXIT
           curl --fail --silent --show-error --max-time 3 \
             --retry 15 --retry-all-errors --retry-delay 2 \
             http://127.0.0.1:8080/health
           mkdir -p dist
-          tar -czf "dist/$ARCHIVE.tar.gz" -C "$(dirname "$binary")" audio-audit
+          tar -czf "dist/$ARCHIVE.tar.gz" -C "$(dirname "$binary")" kanade
 
       - name: Test and package Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $binary = Resolve-Path "target/$env:TARGET/compact/audio-audit.exe"
-          $env:DATA_DIR = Join-Path $env:RUNNER_TEMP audio-audit-data
-          $env:MUSIC_DIR = Join-Path $env:RUNNER_TEMP audio-audit-music
+          $binary = Resolve-Path "target/$env:TARGET/compact/kanade.exe"
+          $env:DATA_DIR = Join-Path $env:RUNNER_TEMP kanade-data
+          $env:MUSIC_DIR = Join-Path $env:RUNNER_TEMP kanade-music
           $env:LISTEN_ADDR = '127.0.0.1:8080'
-          $errorLog = Join-Path $env:RUNNER_TEMP audio-audit.stderr
+          $errorLog = Join-Path $env:RUNNER_TEMP kanade.stderr
           $server = Start-Process -FilePath $binary -PassThru -NoNewWindow -RedirectStandardError $errorLog
           try {
             curl.exe --fail --silent --show-error --max-time 3 --retry 15 --retry-all-errors --retry-delay 2 http://127.0.0.1:8080/health
-            if ($LASTEXITCODE -ne 0) { throw 'Audio Audit health check failed' }
+            if ($LASTEXITCODE -ne 0) { throw 'kanade health check failed' }
             New-Item -ItemType Directory -Path dist | Out-Null
             Compress-Archive -Path $binary -DestinationPath "dist/$env:ARCHIVE.zip"
           } finally {
@@ -166,14 +166,14 @@ jobs:
       - name: Smoke test container
         run: |
           test "$(docker image inspect --format '{{.Architecture}}' "$ARCH_IMAGE")" = "$ARCH"
-          docker run --detach --name audio-audit --tmpfs /data --tmpfs /music \
+          docker run --detach --name kanade --tmpfs /data --tmpfs /music \
             --publish 127.0.0.1:8080:8080 "$ARCH_IMAGE"
-          trap 'docker logs audio-audit; docker rm --force audio-audit' EXIT
+          trap 'docker logs kanade; docker rm --force kanade' EXIT
           curl --fail --silent --show-error --max-time 3 \
             --retry 15 --retry-all-errors --retry-delay 2 \
             http://127.0.0.1:8080/health
-          docker exec audio-audit ffmpeg -version
-          docker exec audio-audit yt-dlp --version
+          docker exec kanade ffmpeg -version
+          docker exec kanade yt-dlp --version
 
       - name: Push architecture image
         env:
@@ -187,7 +187,7 @@ jobs:
     needs: [prepare, binaries, containers]
     runs-on: ubuntu-24.04
     concurrency:
-      group: publish-audio-audit
+      group: publish-kanade
     permissions:
       contents: write
       packages: write
@@ -208,10 +208,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           assets=(
-            "dist/audio-audit-$RELEASE_TAG-linux-x64.tar.gz"
-            "dist/audio-audit-$RELEASE_TAG-linux-arm64.tar.gz"
-            "dist/audio-audit-$RELEASE_TAG-windows-x64.zip"
-            "dist/audio-audit-$RELEASE_TAG-windows-arm64.zip"
+            "dist/kanade-$RELEASE_TAG-linux-x64.tar.gz"
+            "dist/kanade-$RELEASE_TAG-linux-arm64.tar.gz"
+            "dist/kanade-$RELEASE_TAG-windows-x64.zip"
+            "dist/kanade-$RELEASE_TAG-windows-arm64.zip"
           )
           for asset in "${assets[@]}"; do
             test -s "$asset"

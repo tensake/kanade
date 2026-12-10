@@ -16,7 +16,7 @@ mod captions;
 
 const LYRICS_LIMIT: usize = 256 * 1024;
 const LRCLIB_DELAY: Duration = Duration::from_millis(300);
-const USER_AGENT: &str = concat!("Audio Audit/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("kanade/", env!("CARGO_PKG_VERSION"));
 const SEARCH_DURATION_TOLERANCE: f64 = 5.0;
 
 pub(crate) enum Lyrics {

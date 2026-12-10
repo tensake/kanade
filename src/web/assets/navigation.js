@@ -1,4 +1,4 @@
-const pagePath = /^(?:\/|\/library\/songs|\/search|\/doctor|\/direct-download|\/discover(?:\/artists\/[A-Za-z0-9_-]+)?|\/watches(?:\/\d+)?|\/settings(?:\/(?:downloads|appearance|account|navidrome|recommendations))?|\/appearance|\/edit\/\d+)$/;
+const pagePath = /^(?:\/|\/library\/songs|\/search|\/doctor|\/direct-download|\/discover(?:\/(?:artists|playlists|deezer-albums)\/[A-Za-z0-9_-]+|\/albums\/[A-Za-z0-9_-]+(?:\/\d+\/\d+)?|\/navidrome\/(?:album|playlist)\/[^/]+)?|\/watches(?:\/\d+)?|\/settings(?:\/(?:downloads|appearance|account|navidrome|recommendations))?|\/appearance|\/edit\/\d+)$/;
 
 export function enableNavigation(mountPage) {
     const app = document.querySelector(".app");
@@ -10,7 +10,7 @@ export function enableNavigation(mountPage) {
     const watchPanel = sidebar.querySelector("#app-sidebar-watches");
     const primaryLinks = [...sidebar.querySelectorAll(".app-nav [data-ak-nav-item]")];
     const compactViewport = matchMedia("(max-width: 42rem)");
-    const sidebarKey = "librarian.sidebar-collapsed";
+    const sidebarKey = "kanade.sidebar-collapsed";
     const layout = document.documentElement;
     let sidebarPreference = layout.dataset.sidebarPreference;
 
@@ -85,7 +85,7 @@ export function enableNavigation(mountPage) {
     let current = 0;
     const scroll = new Map();
     history.scrollRestoration = "manual";
-    history.replaceState({ ...history.state, audioAuditEntry: current }, "");
+    history.replaceState({ ...history.state, kanadeEntry: current }, "");
 
     function report(text = "") {
         status.textContent = text;
@@ -129,14 +129,14 @@ export function enableNavigation(mountPage) {
                 return;
             }
             if (target.origin !== location.origin || !response.headers.get("Content-Type")?.startsWith("text/html")) {
-                throw new Error("Expected a Librarian page");
+                throw new Error("Expected a kanade page");
             }
             if (!response.redirected) target.hash = url.hash;
             const doc = new DOMParser().parseFromString(await response.text(), "text/html");
             const nextView = doc.querySelector(".app > [data-app-view]");
             const nextSidebar = doc.querySelector(".app > [data-app-sidebar]");
             if (request !== controller) return;
-            if (!nextView || !nextSidebar) throw new Error("Missing Librarian page content");
+            if (!nextView || !nextSidebar) throw new Error("Missing kanade page content");
             if (!refresh || !sidebar.contains(document.activeElement)) updateSidebar(nextSidebar);
             if (!refresh) search.elements.q.value = doc.querySelector("#global-search-query").value;
             outlet.replaceChildren(...nextView.childNodes);
@@ -146,14 +146,14 @@ export function enableNavigation(mountPage) {
                 doc.querySelector('meta[name="color-scheme"]').content;
             if (pop !== undefined) {
                 current = pop ?? ++sequence;
-                history.replaceState({ ...history.state, audioAuditEntry: current }, "", target);
+                history.replaceState({ ...history.state, kanadeEntry: current }, "", target);
             } else if (!refresh) {
                 const address = method === "POST" && !response.redirected ? location.href : target;
                 current = ++sequence;
-                history.pushState({ audioAuditEntry: current }, "", address);
+                history.pushState({ kanadeEntry: current }, "", address);
             }
             mountPage();
-            window.dispatchEvent(new Event("audio-audit:navigated"));
+            window.dispatchEvent(new Event("kanade:navigated"));
             if (!refresh) {
                 const heading = outlet.querySelector("[data-nav-focus]") ?? outlet.querySelector("main h1") ?? outlet.querySelector("main");
                 if (heading) {
@@ -190,7 +190,7 @@ export function enableNavigation(mountPage) {
             request?.abort();
             scroll.set(current, window.scrollY);
             current = ++sequence;
-            history.pushState({ audioAuditEntry: current }, "", url);
+            history.pushState({ kanadeEntry: current }, "", url);
             scrollToTarget(url);
             return;
         }
@@ -222,12 +222,12 @@ export function enableNavigation(mountPage) {
     });
 
     window.addEventListener("popstate", event => {
-        void navigate(new URL(location.href), { pop: event.state?.audioAuditEntry ?? null });
+        void navigate(new URL(location.href), { pop: event.state?.kanadeEntry ?? null });
     });
-    window.addEventListener("audio-audit:refresh-view", () => {
+    window.addEventListener("kanade:refresh-view", () => {
         void navigate(new URL(location.href), { refresh: true });
     });
-    window.addEventListener("audio-audit:watch-played", async () => {
+    window.addEventListener("kanade:watch-played", async () => {
         watchRequest?.abort();
         const controller = new AbortController();
         watchRequest = controller;

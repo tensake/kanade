@@ -59,6 +59,17 @@ pub fn local(s: &LibrarySong) -> Song {
         ..Default::default()
     }
 }
+pub(crate) fn match_collection(tracks: &mut [Song], candidates: Vec<Song>) {
+    let mut pool = Pool::default();
+    for candidate in candidates {
+        pool.insert(candidate);
+    }
+    for song in tracks {
+        if let Some(index) = pool.find(song) {
+            song.absorb(&pool.songs[index]);
+        }
+    }
+}
 const NAVIDROME_NOT_CONNECTED: &str =
     "Navidrome is not connected. Connect it in Settings → Navidrome.";
 const NAVIDROME_UNAVAILABLE: &str =
@@ -449,6 +460,14 @@ async fn reconcile(
                 changed = true;
                 j.synced = false;
             }
+            if !hit.remote_album.is_empty() && s.remote_album != hit.remote_album {
+                s.remote_album.clone_from(&hit.remote_album);
+                changed = true;
+            }
+            if s.art.is_empty() && !hit.art.is_empty() {
+                s.art.clone_from(&hit.art);
+                changed = true;
+            }
             if s.rating != hit.rating
                 || s.favourite != hit.favourite
                 || s.temporary != hit.temporary
@@ -610,7 +629,7 @@ async fn reconcile(
                     app.navidrome
                         .sync_recommendation(
                             a,
-                            &format!("Audio Audit · {}", k.name()),
+                            &format!("kanade · {}", k.name()),
                             j.remote.as_deref(),
                             &ids,
                         )

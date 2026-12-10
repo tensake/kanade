@@ -68,6 +68,15 @@ impl Settings {
     }
 }
 
+fn cover_url(id: &str) -> String {
+    format!(
+        "/discover/artwork?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("id", id)
+            .finish()
+    )
+}
+
 #[derive(Deserialize)]
 struct Envelope {
     #[serde(rename = "subsonic-response")]
@@ -81,6 +90,7 @@ struct Payload {
     error: Option<ApiError>,
     song: Option<RemoteSong>,
     playlist: Option<RemotePlaylist>,
+    album: Option<RemoteAlbum>,
     playlists: Option<RemotePlaylists>,
     starred2: Option<Starred>,
     #[serde(default)]
@@ -96,6 +106,18 @@ struct RemotePlaylist {
     name: String,
     owner: Option<String>,
     comment: Option<String>,
+    #[serde(default)]
+    entry: Vec<RemoteSong>,
+}
+#[derive(Deserialize)]
+struct RemoteAlbum {
+    name: String,
+    #[serde(default)]
+    song: Vec<RemoteSong>,
+}
+pub(crate) struct Collection {
+    pub name: String,
+    pub songs: Vec<crate::recommendations::model::Song>,
 }
 #[derive(Deserialize)]
 struct RemotePlaylists {
@@ -144,6 +166,7 @@ pub(crate) struct RemoteSong {
     title: String,
     artist: Option<String>,
     album: Option<String>,
+    album_id: Option<String>,
     display_artist: Option<String>,
     cover_art: Option<String>,
     duration: Option<u64>,
@@ -342,6 +365,7 @@ struct State {
 #[derive(Clone)]
 pub struct Navidrome {
     client: Client,
+    streaming: Client,
     state: Arc<Mutex<State>>,
 }
 
@@ -365,8 +389,14 @@ impl Navidrome {
         Ok(Self {
             client: Client::builder()
                 .redirect(redirect::Policy::none())
-                .user_agent(concat!("AudioAudit/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("kanade/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(4))
+                .build()?,
+            streaming: Client::builder()
+                .redirect(redirect::Policy::none())
+                .user_agent(concat!("kanade/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(4))
+                .read_timeout(Duration::from_secs(20))
                 .build()?,
             state: Arc::new(Mutex::new(State {
                 settings: store.navidrome_settings().await?.map(Arc::new),
@@ -396,11 +426,107 @@ impl Navidrome {
         Ok(())
     }
 
+    pub(crate) async fn collections(&self, account: &Settings) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .request(account, "getPlaylists", &[])
+            .await?
+            .playlists
+            .map(|list| list.playlist.into_iter().map(|p| (p.id, p.name)).collect())
+            .unwrap_or_default())
+    }
+
+    pub(crate) async fn collection(
+        &self,
+        account: &Settings,
+        id: &str,
+        album: bool,
+    ) -> Result<Collection> {
+        let endpoint = if album { "getAlbum" } else { "getPlaylist" };
+        let result = self.request(account, endpoint, &[("id", id)]).await?;
+        let (name, entries) = if album {
+            let album = result.album.context("Navidrome omitted the album")?;
+            (album.name, album.song)
+        } else {
+            let playlist = result.playlist.context("Navidrome omitted the playlist")?;
+            (playlist.name, playlist.entry)
+        };
+        Ok(Collection {
+            name,
+            songs: entries
+                .into_iter()
+                .map(|s| {
+                    let annotations = s.annotations();
+                    crate::recommendations::model::Song {
+                        title: s.title,
+                        artist: s.display_artist.or(s.artist).unwrap_or_default(),
+                        album: s.album.unwrap_or_default(),
+                        remote_album: s.album_id.unwrap_or_default(),
+                        duration: s.duration.unwrap_or_default(),
+                        art: s.cover_art.as_deref().map(cover_url).unwrap_or_default(),
+                        remote: s.id,
+                        rating: annotations.rating,
+                        favourite: annotations.favourite,
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) async fn scrobble_stream(&self, id: &str) -> Result<()> {
+        let account = self
+            .recommendation_account()
+            .await
+            .context("No Navidrome connection")?;
+        self.request(&account, "scrobble", &[("id", id), ("submission", "true")])
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn remote_song_annotations(
+        &self,
+        id: &str,
+    ) -> Result<Option<SongAnnotations>> {
+        let Some(account) = self.recommendation_account().await else {
+            return Ok(None);
+        };
+        Ok(self
+            .request(&account, "getSong", &[("id", id)])
+            .await?
+            .song
+            .map(|song| song.annotated_song()))
+    }
+
+    pub(crate) async fn stream(
+        &self,
+        id: &str,
+        range: Option<&reqwest::header::HeaderValue>,
+        compatible: bool,
+    ) -> Result<reqwest::Response> {
+        let account = self
+            .recommendation_account()
+            .await
+            .context("No Navidrome connection")?;
+        let format = if compatible { "mp3" } else { "raw" };
+        self.send_with_range(&account, "stream", &[("id", id), ("format", format)], range)
+            .await
+    }
+
     async fn send(
         &self,
         settings: &Settings,
         endpoint: &str,
         pairs: &[(&str, &str)],
+    ) -> Result<reqwest::Response> {
+        self.send_with_range(settings, endpoint, pairs, None).await
+    }
+
+    async fn send_with_range(
+        &self,
+        settings: &Settings,
+        endpoint: &str,
+        pairs: &[(&str, &str)],
+        range: Option<&reqwest::header::HeaderValue>,
     ) -> Result<reqwest::Response> {
         let url = Url::parse(&settings.url)?.join(&format!("rest/{endpoint}.view"))?;
         let salt = base64::Engine::encode(
@@ -415,23 +541,33 @@ impl Navidrome {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let response = self
-            .client
+        let client = if endpoint == "stream" {
+            &self.streaming
+        } else {
+            &self.client
+        };
+        let mut request = client
             .get(url)
             .query(&[
                 ("u", settings.username.as_str()),
                 ("t", &token),
                 ("s", &salt),
                 ("v", "1.16.1"),
-                ("c", "Audio Audit"),
+                ("c", "kanade"),
                 ("f", "json"),
             ])
-            .query(pairs)
+            .query(pairs);
+        if let Some(range) = range {
+            request = request.header(reqwest::header::RANGE, range);
+        }
+        let response = request
             .send()
             .await
             .map_err(reqwest::Error::without_url)
             .context("Could not connect to Navidrome")?;
-        if !response.status().is_success() {
+        if !response.status().is_success()
+            && response.status() != reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        {
             bail!("Navidrome returned HTTP {}.", response.status());
         }
         Ok(response)
@@ -608,6 +744,7 @@ impl Navidrome {
                     title: s.title.clone(),
                     artist: s.artist.clone().unwrap_or_default(),
                     album: s.album.clone().unwrap_or_default(),
+                    remote_album: s.album_id.clone().unwrap_or_default(),
                     remote: s.id.clone(),
                     art: if local.is_empty() {
                         s.cover_art
@@ -664,16 +801,27 @@ impl Navidrome {
             &settings.username,
             name,
         ))?);
-        let marker = format!("Audio Audit managed playlist {:x}", identity);
+        let marker = format!("kanade managed playlist {:x}", identity);
         let staging = format!("{name} [{}]", &marker[marker.len() - 16..]);
         let replace = async |id: &str| {
             let mut pairs = vec![("playlistId", id)];
             pairs.extend(ids.iter().map(|id| ("songId", *id)));
             self.request(settings, "createPlaylist", &pairs).await
         };
+        let publish = async |id: &str| {
+            self.request(
+                settings,
+                "updatePlaylist",
+                &[("playlistId", id), ("name", name), ("comment", &marker)],
+            )
+            .await
+        };
         if let Some(id) = previous {
             match replace(id).await {
-                Ok(_) => return Ok(id.to_owned()),
+                Ok(_) => {
+                    publish(id).await?;
+                    return Ok(id.to_owned());
+                }
                 Err(e) if e.downcast_ref::<Rejected>().is_some_and(|r| r.0 == 70) => {}
                 Err(e) => return Err(e),
             }
@@ -700,12 +848,7 @@ impl Navidrome {
                 .context("Navidrome omitted the playlist ID")?
                 .id
         };
-        self.request(
-            settings,
-            "updatePlaylist",
-            &[("playlistId", &id), ("name", name), ("comment", &marker)],
-        )
-        .await?;
+        publish(&id).await?;
         Ok(id)
     }
     pub async fn recommendation_artwork(&self, id: &str) -> Result<(String, Vec<u8>)> {

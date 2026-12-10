@@ -27,6 +27,7 @@ pub struct DownloadTrack {
 pub struct WatchTrack {
     pub id: i64,
     pub title: String,
+    pub video: Option<String>,
     pub album: String,
     pub release_id: Option<String>,
     pub release_kind: Option<String>,
@@ -71,6 +72,7 @@ fn row(row: &Row) -> tokio_rusqlite::rusqlite::Result<WatchTrack> {
         release_kind: row.get(13)?,
         release_year: row.get(14)?,
         top_rank: row.get(15)?,
+        video: row.get(16)?,
     })
 }
 
@@ -109,7 +111,8 @@ impl Store {
                     CASE WHEN ?2 THEN nullif(json_extract(t.payload,'$.album.release.id'),'') END,
                     CASE WHEN ?2 THEN json_extract(t.payload,'$.album.release.kind') END,
                     CASE WHEN ?2 THEN json_extract(t.payload,'$.album.release.year') END,
-                    CASE WHEN ?2 THEN json_extract(t.payload,'$.top_rank') END
+                    CASE WHEN ?2 THEN json_extract(t.payload,'$.top_rank') END,
+                    CASE WHEN ?2 THEN json_extract(t.payload,'$.track.video') END
                 FROM watch_tracks t LEFT JOIN installed_tracks i ON i.track_key=t.track_key
                 WHERE t.watch_id=?1 ORDER BY t.album COLLATE NOCASE,t.position,t.id")?
                 .query_map(params![watch_id, include_metadata], row)?.collect::<tokio_rusqlite::rusqlite::Result<_>>()

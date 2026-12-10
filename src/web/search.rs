@@ -21,7 +21,7 @@ pub(super) fn form(query: String) -> impl IntoView {
                     action="/search" class="global-search" value=Signal::stored(query)
                     options=SearchOptions {
                         placeholder: "Search songs, albums and artists".into(),
-                        storage_key: "librarian.recent-searches".into(),
+                        storage_key: "kanade.recent-searches".into(),
                         backdrop_filter: Some("blur(18px)".into()),
                         ..Default::default()
                     } />

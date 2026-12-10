@@ -75,7 +75,7 @@ fn is_library_path(path: &Path) -> bool {
     mime(path).is_some()
         && path.components().all(|component| {
             matches!(component, Component::Normal(name)
-            if !name.as_encoded_bytes().starts_with(b".audio-audit-"))
+            if !name.as_encoded_bytes().starts_with(b".kanade-"))
         })
 }
 
@@ -370,7 +370,7 @@ mod tests {
         assert!(audio_url(&root, &outside).is_none());
         for rejected in [
             "../outside.opus",
-            ".audio-audit-doctor-duplicates/song.opus",
+            ".kanade-doctor-duplicates/song.opus",
             "album/cover.png",
         ] {
             assert!(

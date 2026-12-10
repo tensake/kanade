@@ -33,7 +33,7 @@ use crate::{
     },
 };
 
-const DUPLICATES: &str = ".audio-audit-doctor-duplicates";
+const DUPLICATES: &str = ".kanade-doctor-duplicates";
 const SIDECAR_LIMIT: u64 = 8 * 1024 * 1024;
 
 pub(super) fn ffmpeg(path: &Path) -> Command {
@@ -281,7 +281,7 @@ pub(super) fn stage_file(
     extension: Option<&std::ffi::OsStr>,
 ) -> Result<(tempfile::TempDir, PathBuf)> {
     let stage = tempfile::Builder::new()
-        .prefix(".audio-audit-doctor-")
+        .prefix(".kanade-doctor-")
         .tempdir_in(parent)?;
     let mut path = stage.path().join("audio");
     if let Some(extension) = extension {

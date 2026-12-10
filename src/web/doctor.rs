@@ -86,11 +86,23 @@ pub(super) async fn page_view(
     headers: HeaderMap,
 ) -> Response {
     let theme = theme(&headers);
-    let (watches, settings) =
+    let (mut watches, settings) =
         match tokio::try_join!(app.store.watches(), app.store.download_settings()) {
             Ok(result) => result,
             Err(error) => return internal_error(error, theme),
         };
+    if let Some(id) = selection
+        .scope
+        .as_deref()
+        .and_then(|scope| scope.parse::<i64>().ok())
+        && !watches.iter().any(|watch| watch.id == id)
+    {
+        match app.store.watch(id).await {
+            Ok(Some(watch)) if watch.preview => watches.push(watch),
+            Ok(_) => {}
+            Err(error) => return internal_error(error, theme),
+        }
+    }
     let current = app.doctor.status();
     let selected = match selection.scope.as_deref() {
         None => current.watch,
@@ -245,7 +257,7 @@ fn panel(
                     <p class="doctor-muted">"Optimization uses the options saved with this analysis."</p>
                     <div data-doctor-quarantine="" class="doctor-quarantine" hidden=true>
                         <h3 id="doctor-duplicates-heading">"Files to quarantine"</h3>
-                        <p class="doctor-muted">"Doctor moves these duplicates to .audio-audit-doctor-duplicates in your music directory."</p>
+                        <p class="doctor-muted">"Doctor moves these duplicates to .kanade-doctor-duplicates in your music directory."</p>
                         <p data-doctor-duplicate-status="" role="status" hidden=true></p>
                         <div class="doctor-duplicate-scroll" data-doctor-duplicate-scroll="" role="region"
                             tabindex="0" aria-labelledby="doctor-duplicates-heading" hidden=true>

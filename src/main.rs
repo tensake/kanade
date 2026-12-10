@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
         .open(data.join("worker.lock"))
         .context("Open worker lock")?;
     fs2::FileExt::try_lock_exclusive(&worker_lock)
-        .context("Another Audio Audit process is already using this data directory")?;
+        .context("Another kanade process is already using this data directory")?;
 
     let store = store::Store::open(&data).await?;
     let cookies = cookies::YouTubeCookies::new(&data);

@@ -47,6 +47,10 @@ pub(super) fn Player() -> impl IntoView {
     }
 }
 
+pub(super) fn video_thumbnail(id: &str) -> Option<String> {
+    crate::catalog::source::video(id).then(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+}
+
 #[component]
 pub(super) fn TrackCover(
     title: String,
@@ -55,17 +59,21 @@ pub(super) fn TrackCover(
     url: Option<String>,
     mime: Option<&'static str>,
     #[prop(optional_no_strip)] thumbnail: Option<String>,
+    #[prop(optional_no_strip)] video_artwork: Option<String>,
 ) -> impl IntoView {
     let label = format!("Play {title}");
     let hidden = url.is_none();
     let local = url.as_deref().and_then(artwork_url);
     let fallback = thumbnail.as_ref().and(local.clone());
-    let local_artwork = thumbnail.is_none().then_some("");
-    let artwork = thumbnail.or(local);
+    let local_artwork = (thumbnail.is_none() && local.is_some()).then_some("");
+    let video_fallback = (thumbnail.is_some() || local.is_some())
+        .then(|| video_artwork.clone())
+        .flatten();
+    let artwork = thumbnail.or(local).or(video_artwork);
     view! {
         <span class="track-thumbnail song-cover">
             {artwork.map(|src| view! {
-                <img data-song-artwork="" data-artwork-fallback=fallback data-local-artwork=local_artwork
+                <img data-song-artwork="" data-artwork-fallback=fallback data-video-artwork=video_fallback data-local-artwork=local_artwork
                     src=src alt="" width="80" height="80"
                     loading="lazy" referrerpolicy="no-referrer" />
             })}

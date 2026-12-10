@@ -313,7 +313,13 @@ async fn scan_watch(
     library.configure(store.download_settings().await?);
     let report = scan(catalog, library, index, store, watch, &mut mode, activity).await?;
     let success = report.failed == 0;
-    let mut status = if !watch.enabled {
+    let mut status = if watch.preview {
+        if success {
+            "Information cached".to_owned()
+        } else {
+            report.status()
+        }
+    } else if !watch.enabled {
         "Paused".to_owned()
     } else if watch.count_only && success {
         watch.status.clone()

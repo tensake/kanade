@@ -287,13 +287,15 @@ html[data-sidebar-collapsed] .app .sidebar-tasks .task-progress:not([data-indete
     border-block-end: 1px solid var(--ak-border);
     overflow-wrap: anywhere;
 }
+.direct-track-title { display: flex; align-items: center; gap: .55rem; }
+.direct-track-title .track-thumbnail { flex: 0 0 3rem; }
 .direct-track-list span { color: var(--ak-muted); font-size: .85rem; }
 .direct-warnings { color: var(--ak-muted); padding-inline-start: 1.4rem; }
 @media (max-width: 36rem) {
     .direct-lookup { grid-template-columns: minmax(0, 1fr); }
     .direct-lookup > button { justify-self: start; }
     .direct-track-list li { grid-template-columns: minmax(0, 1fr) minmax(0, 8rem); }
-    .direct-track-list span:last-child { grid-column: 1 / -1; }
+    .direct-track-list li > span:last-child { grid-column: 1 / -1; }
 }
 @media (prefers-reduced-motion: no-preference) {
     .app[data-sidebar-animate] .app-sidebar-watch-panel {
@@ -1128,15 +1130,22 @@ html[data-initial-layout] .library-history-form [data-storage-apply]:not([data-s
     }
 }
 
-.discover, .rediscover, .discover-settings fieldset {display:grid;gap:1rem}
-.discover-playlist {padding:1.2rem;border:1px solid var(--ak-border,currentColor);border-radius:1rem}
-.discover-heading,.discover-actions {display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
-.discover-heading img,.related-artists img {object-fit:cover;border-radius:.5rem}
-.discover-heading h2,.discover-heading h3,.discover-heading p {margin:0 0 .35rem}
-.discover-tracks,.related-artists {list-style:none;padding:0}
-.discover-tracks li {padding:.65rem 0}
-.discover-tracks summary {cursor:pointer}
-.discover-settings label,.related-artists a,.related-artists small {display:block}
-.discover-settings input[type=number] {max-width:8rem}
-.related-artists {display:grid;grid-template-columns:repeat(auto-fill,minmax(8rem,1fr));gap:1rem}
-.related-artists strong {display:block}
+.discover, .rediscover, .discover-settings fieldset { display: grid; gap: 1rem; }
+.discover-page-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.discover-page-heading h1 { margin: 0; }
+.app .discover-settings-link { display: grid; place-items: center; inline-size: 2.75rem; block-size: 2.75rem; padding: 0; }
+.discover-settings-link svg { inline-size: 1.25rem; block-size: 1.25rem; }
+.discover-playlist { border: 1px solid var(--ak-border); border-radius: var(--ak-radius); }
+.app .discover-collection-link { display: flex; align-items: center; gap: 1rem; padding: 1rem; color: var(--ak-text); text-decoration: none; }
+.discover-collection-link:hover h3 { text-decoration: underline; }
+.discover-collection-link .track-thumbnail { flex: 0 0 5rem; }
+.discover-heading h3, .discover-heading p { margin: 0 0 .3rem; }
+.discover-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.discover-tracks, .discover-collections { list-style: none; margin: 0; padding: 0; }
+.discover-tracks li, .discover-collections li { padding: .55rem 0; }
+.discover-tracks summary { cursor: pointer; }
+.discover-settings label { display: block; }
+.discover-settings input[type=number] { max-width: 8rem; }
+.playlist-setting { display: flex; align-items: end; flex-wrap: wrap; gap: .65rem; }
+.playlist-setting > :first-child { min-inline-size: min(100%, 12rem); }
+img[data-song-artwork][hidden] { display: none; }

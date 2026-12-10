@@ -150,7 +150,7 @@ impl Song {
             rate: properties.audio_bitrate(),
             encoder: values(ItemKey::EncoderSoftware)
                 .chain(values(ItemKey::EncoderSettings))
-                .find(|value| value.starts_with("Audio Audit ("))
+                .find(|value| value.starts_with("kanade ("))
                 .map(str::to_owned),
             samples: properties.sample_rate(),
             channels: properties.channels(),

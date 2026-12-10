@@ -10,7 +10,7 @@ use crate::{navidrome::Settings, web::App, worker::playback::audio_url};
 
 use super::model::{Config, Kind, Playlist, Pool, Song};
 
-pub(crate) const DIR: &str = "Audio Audit Trials";
+pub(crate) const DIR: &str = "kanade Trials";
 
 pub(super) fn prefix(scope: &str) -> String {
     format!("{DIR}/{:x}", Sha256::digest(scope))
@@ -107,13 +107,19 @@ pub(super) async fn review(
     }
     let mut removed = Vec::new();
     let mut scan = false;
-    let prefix = prefix(scope);
+    let scope_hash = format!("{:x}", Sha256::digest(scope));
     let root = &app.music_root;
     for (relative, destination) in app.store.rec_trials(scope.into(), kind).await? {
         let relative_path = Path::new(&relative);
         let permanent = Path::new(&destination);
+        let mut parts = relative_path.components();
+        let trial_dir = parts.next().and_then(|part| part.as_os_str().to_str());
         ensure!(
-            relative_path.starts_with(&prefix) && !permanent.starts_with(DIR),
+            trial_dir.is_some_and(|dir| dir.ends_with(" Trials") && !permanent.starts_with(dir))
+                && parts
+                    .next()
+                    .is_some_and(|part| part.as_os_str() == scope_hash.as_str())
+                && !permanent.starts_with(DIR),
             "Invalid trial recording location"
         );
         let source = checked_path(root, relative_path)?;

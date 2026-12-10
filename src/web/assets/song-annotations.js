@@ -81,7 +81,7 @@ export function mountSongAnnotations(player) {
         }
     }
 
-    document.addEventListener("audio-audit:track-source", event => {
+    document.addEventListener("kanade:track-source", event => {
         const controls = event.target.closest("[data-song-entry]")?.querySelector(selector);
         const url = event.target.getAttribute("href");
         if (controls && url) void refresh(controls, url);

@@ -69,7 +69,7 @@ function bindPage(signal) {
         renderPageTasks();
     }
     if (document.querySelector("[data-rec-pending]")) {
-        setTimeout(() => window.dispatchEvent(new Event("audio-audit:refresh-view")), 5000);
+        setTimeout(() => window.dispatchEvent(new Event("kanade:refresh-view")), 5000);
     }
     const refreshTimes = document.querySelectorAll("[data-rec-refresh]");
     if (refreshTimes.length && globalThis.Temporal?.Instant && Intl.DurationFormat) {
@@ -92,10 +92,11 @@ function bindPage(signal) {
     if (related) {
         fetch(related.dataset.relatedArtists, { signal, headers: { Accept: "text/html" } })
             .then(async response => {
-                if (!response.ok) return;
+                if (!response.ok || signal.aborted) return;
                 const document = new DOMParser().parseFromString(await response.text(), "text/html");
-                const section = document.querySelector(".discover-playlist");
-                if (section && !signal.aborted) related.replaceWith(section);
+                const shelf = document.querySelector("[data-related-shelf]")?.closest(".ak-section");
+                if (shelf) related.replaceWith(shelf);
+                else related.remove();
             }).catch(() => {});
     }
     const artistMetrics = document.querySelector("[data-artist-metrics]");
@@ -271,7 +272,7 @@ function bindPage(signal) {
                 if (tracks.length !== rows.size || tracks.some(track => rows.get(track.id)?.[0].catalog !== track.catalog)) {
                     // Refresh release groups without interrupting an open player.
                     if (!document.querySelector("[data-audio-player]:not([hidden])")) {
-                        window.dispatchEvent(new Event("audio-audit:refresh-view"));
+                        window.dispatchEvent(new Event("kanade:refresh-view"));
                         return;
                     }
                 }
@@ -360,14 +361,14 @@ function bindPage(signal) {
         if (!track.playback) {
             link.removeAttribute("href");
             link.hidden = true;
-            link.dispatchEvent(new Event("audio-audit:track-source", { bubbles: true }));
+            link.dispatchEvent(new Event("kanade:track-source", { bubbles: true }));
             return;
         }
         link.setAttribute("href", track.playback);
         link.dataset.mime = track.mime ?? "";
         link.hidden = false;
         setPlaybackArtwork(link.parentElement, track.playback);
-        link.dispatchEvent(new Event("audio-audit:track-source", { bubbles: true }));
+        link.dispatchEvent(new Event("kanade:track-source", { bubbles: true }));
     }
 
     function setPlaybackArtwork(cover, playback) {
@@ -454,6 +455,7 @@ function bindPage(signal) {
         }
 
         renderWatches();
+        whenVisible(watchGrid, () => staggerWatches(0));
         const resize = new ResizeObserver(renderWatches);
         resize.observe(watchGrid);
         button.addEventListener("click", event => {
@@ -1135,7 +1137,7 @@ function watchTaskActivity() {
         revision++;
         schedule(0);
     });
-    window.addEventListener("audio-audit:navigated", () => {
+    window.addEventListener("kanade:navigated", () => {
         revision++;
         schedule(0);
     });

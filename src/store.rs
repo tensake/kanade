@@ -32,7 +32,7 @@ use tokio_rusqlite::{
 
 pub(crate) const PAGE_SIZE: i64 = 24;
 pub(crate) const DEFAULT_INTERVAL_MINUTES: u32 = 24 * 60;
-const COLUMNS: &str = "id, label, url, enabled, status, phase, revision, source_name, new_only, total_songs, total_albums, artwork, interval_minutes, last_played";
+const COLUMNS: &str = "id, label, url, enabled, status, phase, revision, source_name, new_only, total_songs, total_albums, artwork, interval_minutes, last_played, preview";
 
 #[derive(Clone)]
 pub(crate) struct Store(Connection);
@@ -53,6 +53,7 @@ pub(crate) struct Watch {
     pub total_songs: Option<i64>,
     pub total_albums: Option<i64>,
     pub count_only: bool,
+    pub preview: bool,
     pub interval_minutes: u32,
     pub last_played: i64,
 }
@@ -105,10 +106,11 @@ fn row(row: &Row<'_>) -> tokio_rusqlite::rusqlite::Result<Watch> {
         artwork: row.get(11)?,
         interval_minutes: row.get(12)?,
         last_played: row.get(13)?,
-        baseline: row.get(14)?,
+        baseline: row.get(15)?,
         total_songs: row.get(9)?,
         total_albums: row.get(10)?,
-        count_only: row.get(15)?,
+        count_only: row.get(16)?,
+        preview: row.get(14)?,
     })
 }
 
@@ -121,7 +123,7 @@ fn now() -> i64 {
 
 impl Store {
     pub async fn open(data: &Path) -> Result<Self> {
-        let db_path = data.join("audio-audit.sqlite3");
+        let db_path = data.join("kanade.sqlite3");
         let old_db = data.join("release-watch.sqlite3");
         if !db_path.try_exists()? && old_db.try_exists()? {
             let staged = tempfile::NamedTempFile::new_in(data)?;
@@ -152,8 +154,8 @@ impl Store {
                 .open(&db_path)?;
             for path in [
                 &db_path,
-                &data.join("audio-audit.sqlite3-wal"),
-                &data.join("audio-audit.sqlite3-shm"),
+                &data.join("kanade.sqlite3-wal"),
+                &data.join("kanade.sqlite3-shm"),
             ] {
                 match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
                     Ok(()) => {}
@@ -379,6 +381,13 @@ impl Store {
                 )?;
                 tx.pragma_update(None, "user_version", 19)?;
             }
+            if version < 20 {
+                tx.execute_batch(
+                    "ALTER TABLE watches ADD COLUMN preview INTEGER NOT NULL DEFAULT 0;
+                     CREATE UNIQUE INDEX catalog_preview_url ON watches(url) WHERE preview=1;",
+                )?;
+                tx.pragma_update(None, "user_version", 20)?;
+            }
             tx.execute("DELETE FROM account_sessions WHERE recovery=1 OR expires_at<=unixepoch()", [])?;
             tx.execute("UPDATE watches SET manual_scan=1 WHERE manual_scan>1", [])?;
             tx.commit()?;
@@ -426,7 +435,7 @@ impl Store {
             .0
             .call(move |db| -> tokio_rusqlite::rusqlite::Result<_> {
                 db.prepare(&format!(
-                    "SELECT {COLUMNS}, NULL, 0 FROM watches WHERE id > ? ORDER BY id LIMIT ?"
+                    "SELECT {COLUMNS}, NULL, 0 FROM watches WHERE preview=0 AND id > ? ORDER BY id LIMIT ?"
                 ))?
                 .query_map(params![after, PAGE_SIZE + 1], row)?
                 .collect::<Result<Vec<_>, _>>()
@@ -439,7 +448,7 @@ impl Store {
             .0
             .call(|db| -> tokio_rusqlite::rusqlite::Result<_> {
                 db.prepare(&format!(
-                    "SELECT {COLUMNS}, NULL, 0 FROM watches ORDER BY id"
+                    "SELECT {COLUMNS}, NULL, 0 FROM watches WHERE preview=0 ORDER BY id"
                 ))?
                 .query_map([], row)?
                 .collect()
@@ -457,6 +466,85 @@ impl Store {
                     row,
                 )
                 .optional()
+            })
+            .await?)
+    }
+
+    pub async fn watch_by_url(&self, url: String) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .call(move |db| {
+                db.query_row(
+                    "SELECT id FROM watches WHERE url=? ORDER BY preview, id LIMIT 1",
+                    [url],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .await?)
+    }
+
+    pub async fn watched_artist(&self, channel: String, name: String) -> Result<Option<i64>> {
+        if name.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .0
+            .call(move |db| {
+                db.query_row(
+                    "SELECT w.id FROM watches w
+                 WHERE w.preview=0 AND w.url LIKE 'https://music.youtube.com/@%'
+                   AND coalesce(w.source_name, w.label)=?1 COLLATE NOCASE
+                   AND EXISTS (
+                       SELECT 1 FROM watch_tracks t
+                       WHERE t.watch_id=w.id AND (
+                         json_extract(t.payload, '$.album.artists[0].id')=?2
+                         OR json_extract(t.payload, '$.artists[0].id')=?2
+                       )
+                   )
+                 ORDER BY w.id LIMIT 1",
+                    params![name, channel],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .await?)
+    }
+
+    pub async fn fetch_preview(
+        &self,
+        url: String,
+        label: String,
+        artwork: Option<String>,
+    ) -> Result<i64> {
+        Ok(self
+            .0
+            .call(move |db| {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let id = tx
+                    .query_row(
+                        "SELECT id FROM watches WHERE url=? ORDER BY preview, id LIMIT 1",
+                        [&url],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let id = if let Some(id) = id {
+                    tx.execute(
+                        "UPDATE watches SET manual_scan=1, status='Fetch queued'
+                     WHERE id=? AND preview=1 AND phase<>'running'",
+                        [id],
+                    )?;
+                    id
+                } else {
+                    tx.execute(
+                    "INSERT INTO watches(label,url,artwork,enabled,status,phase,preview,manual_scan)
+                     VALUES (?,?,?,0,'Fetch queued','paused',1,1)",
+                    params![label, url, artwork],
+                )?;
+                    tx.last_insert_rowid()
+                };
+                tx.commit()?;
+                Ok::<_, tokio_rusqlite::rusqlite::Error>(id)
             })
             .await?)
     }
@@ -529,10 +617,21 @@ impl Store {
                     tx.commit()?;
                     Ok(changed)
                 }
-                None => db.execute(
-                    "INSERT INTO watches(label, url, enabled, status, phase, new_only, interval_minutes) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    params![label, url, enabled, status, phase, new_only, interval_minutes.unwrap_or(DEFAULT_INTERVAL_MINUTES)],
-                ),
+                None => {
+                    let changed = db.execute(
+                        "UPDATE watches SET preview=0, label=?1, enabled=?3, status=?4,
+                         phase=?5, new_only=?6, interval_minutes=?7, next_scan=0,
+                         manual_scan=0, revision=revision+1 WHERE url=?2 AND preview=1",
+                        params![label, url, enabled, status, phase, new_only, interval_minutes.unwrap_or(DEFAULT_INTERVAL_MINUTES)],
+                    )?;
+                    if changed != 0 {
+                        return Ok(changed);
+                    }
+                    db.execute(
+                        "INSERT INTO watches(label, url, enabled, status, phase, new_only, interval_minutes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        params![label, url, enabled, status, phase, new_only, interval_minutes.unwrap_or(DEFAULT_INTERVAL_MINUTES)],
+                    )
+                },
             }
         }).await?;
         Ok(changed > 0)
@@ -572,7 +671,7 @@ impl Store {
                             "SELECT {COLUMNS}, baseline, (enabled=0 OR (manual_scan=0 AND next_scan > ?1)) FROM watches
                           WHERE (manual_scan=1 AND phase <> 'running') OR (enabled=1 AND phase <> 'running'
                             AND (next_scan <= ?1 OR (phase='complete' AND (total_songs IS NULL OR catalog_ready=0))))
-                            OR (enabled=0 AND phase='paused' AND catalog_ready=0 AND next_scan <= ?1)
+                            OR (preview=0 AND enabled=0 AND phase='paused' AND catalog_ready=0 AND next_scan <= ?1)
                           ORDER BY (manual_scan=1) DESC, next_scan, id LIMIT 1"
                         ),
                         [now()],
@@ -641,6 +740,53 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn preview_is_manual_cached_and_can_become_a_watch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path()).await?;
+        let url = "https://music.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+        let (first, second) = tokio::try_join!(
+            store.fetch_preview(url.clone(), "Artist".into(), None),
+            store.fetch_preview(url.clone(), "Artist".into(), None),
+        )?;
+        assert_eq!(first, second);
+        assert_eq!(store.watch_by_url(url.clone()).await?, Some(first));
+        assert!(store.watches().await?.is_empty());
+        assert!(store.page(0).await?.is_empty());
+
+        let scan = store.claim().await?.context("queued preview")?;
+        assert!(scan.preview && scan.count_only && !scan.enabled);
+        store
+            .fetch_preview(url.clone(), "Artist".into(), None)
+            .await?;
+        store
+            .finish(
+                scan,
+                ScanResult {
+                    status: "Information cached".into(),
+                    success: true,
+                    source_name: Some("Full artist name".into()),
+                    artwork: Some("https://example.test/cover".into()),
+                    baseline: None,
+                    counts: Some((8, 2)),
+                },
+            )
+            .await?;
+        assert!(store.claim().await?.is_none());
+        let cached = store.watch(first).await?.context("cached artist")?;
+        assert_eq!(cached.display_name(), "Full artist name");
+        assert_eq!(cached.total_songs, Some(8));
+
+        store
+            .save(None, "Artist".into(), url, true, true, None)
+            .await?;
+        let watched = store.claim().await?.context("promoted watch")?;
+        assert_eq!(watched.id, first);
+        assert!(watched.enabled && watched.new_only && !watched.preview);
+        assert_eq!(store.watches().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn schedules_release_metadata_refresh_for_legacy_artist_watches() -> Result<()> {
         let data = tempfile::tempdir()?;
         let store = Store::open(data.path()).await?;
@@ -656,6 +802,8 @@ mod tests {
                  DROP TABLE account_sessions;
                  DROP TABLE navidrome_settings;
                  ALTER TABLE watches DROP COLUMN manual_scan;
+                 DROP INDEX catalog_preview_url;
+                 ALTER TABLE watches DROP COLUMN preview;
                  INSERT INTO watches(id,label,url,enabled,status,phase,catalog_ready,next_scan)
                  VALUES
                      (1,'Old artist','https://music.youtube.com/@Chenomio',1,'Ready','complete',1,9999999999),

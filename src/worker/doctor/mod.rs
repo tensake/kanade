@@ -82,7 +82,7 @@ fn serialize_output_format<S: Serializer>(
 
 // Record the requested bitrate so a variable-rate encoder is not applied repeatedly.
 fn bitrate_encoder(rate: u16) -> String {
-    format!("Audio Audit ({rate} kbps)")
+    format!("kanade ({rate} kbps)")
 }
 
 impl Options {

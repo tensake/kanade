@@ -135,9 +135,11 @@ pub struct Song {
     pub channel: String,
     pub deezer_artist: u64,
     pub deezer: String,
+    pub deezer_album: u64,
     pub genre: String,
     pub local: String,
     pub remote: String,
+    pub remote_album: String,
     pub art: String,
     pub plays: u32,
     pub last: i64,
@@ -246,6 +248,8 @@ impl Song {
         fill!(
             local,
             remote,
+            remote_album,
+            yt_album,
             album,
             art,
             mbid,
@@ -257,6 +261,9 @@ impl Song {
         );
         if self.channel.is_empty() {
             self.channel.clone_from(&other.channel)
+        }
+        if self.deezer_album == 0 {
+            self.deezer_album = other.deezer_album;
         }
         if self.deezer_artist == 0 {
             self.deezer_artist = other.deezer_artist;

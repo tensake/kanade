@@ -287,6 +287,7 @@ async fn worker_requires_navidrome_and_resumes_when_available() -> Result<()> {
             let mut songs=vec![];
             if q["songOffset"]=="0"{
                 songs.push(json!({"id":"original","title":"Unheard","artist":"Seed","album":"First album","duration":180}));
+                songs.push(json!({"id":"blocked","title":"Unheard blocked song","artist":"Guest & ПОШЛАЯ  МОЛЛИ","album":"Another album","duration":205}));
                 if check_scan.load(Ordering::SeqCst){songs.push(json!({"id":"installed","title":"Acquired","artist":"Band","album":"Record","duration":235}))}
             }
             async move{if online {
@@ -340,7 +341,21 @@ async fn worker_requires_navidrome_and_resumes_when_available() -> Result<()> {
         let j = store.rec_job(scope.clone(), kind).await?;
         assert!(j.generation > 0);
         assert!(j.synced);
+        assert!(
+            j.playlist
+                .tracks
+                .iter()
+                .all(|song| song.remote != "blocked")
+        );
     }
+    assert!(
+        synced
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .all(|id| id != "blocked")
+    );
     let mut j = store.rec_job(scope.clone(), Kind::Weekly).await?;
     let generation = j.generation;
     assert_eq!(j.playlist.tracks.len(), 1);

@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::random;
 
-const COOKIE: &str = "audio_audit_session";
+const COOKIE: &str = "kanade_session";
 const RECOVERY: &str = "RECOVERY_MODE_ADMIN_PASSWORD";
 
 tokio::task_local! { static USERNAME: String; }
@@ -304,7 +304,7 @@ fn unauthorized() -> Response {
             StatusCode::UNAUTHORIZED,
             [(
                 header::WWW_AUTHENTICATE,
-                "Basic realm=\"Audio Audit\", charset=\"UTF-8\"",
+                "Basic realm=\"kanade\", charset=\"UTF-8\"",
             )],
         )
             .into_response(),
@@ -351,15 +351,15 @@ fn login_view(headers: &HeaderMap, next: String, failed: bool) -> Response {
                     <meta charset="utf-8" />
                     <meta name="viewport" content="width=device-width, initial-scale=1" />
                     <meta name="color-scheme" content=scheme(theme) />
-                    <title>"Sign in | Librarian"</title>
-                    <link rel="icon" href="/assets/librarian.svg" type="image/svg+xml" />
+                    <title>"Sign in | kanade"</title>
+                    <link rel="icon" href="/assets/kanade.svg" type="image/svg+xml" />
                     <link rel="stylesheet" href="/assets/aikyatchi.css" />
-                    <link rel="stylesheet" href="/assets/audio-audit.css" />
+                    <link rel="stylesheet" href="/assets/kanade.css" />
                 </head>
                 <body>
                     <ThemeScope theme=theme class="sign-in">
                         <main>
-                            <Section title="Sign in to Librarian">
+                            <Section title="Sign in to kanade">
                                 <form method="post" action="/login" class="ak-stack">
                                     <input type="hidden" name="next" value=next />
                                     {failed.then(|| view! { <Notice tone=Tone::Danger announce=true>"Check your username and password."</Notice> })}

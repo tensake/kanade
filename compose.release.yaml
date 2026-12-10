@@ -1,6 +1,8 @@
+name: kanade
+
 services:
-  audio-audit:
-    image: ${AUDIO_AUDIT_IMAGE:-ghcr.io/tensake/audio-audit:latest}
+  kanade:
+    image: ${KANADE_IMAGE:-ghcr.io/tensake/kanade:latest}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]

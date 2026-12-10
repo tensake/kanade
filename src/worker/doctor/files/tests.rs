@@ -154,7 +154,7 @@ async fn quarantines_exact_audio_and_preserves_lyrics_and_watch_paths() -> Resul
         "[00:00.50]Fixture lyrics"
     );
     assert_eq!(fs::read_dir(root.join(DUPLICATES))?.count(), 1);
-    let db = tokio_rusqlite::rusqlite::Connection::open(temp.path().join("audio-audit.sqlite3"))?;
+    let db = tokio_rusqlite::rusqlite::Connection::open(temp.path().join("kanade.sqlite3"))?;
     let path: String = db.query_row(
         "SELECT path FROM installed_tracks WHERE track_key='fixture'",
         [],

@@ -13,7 +13,7 @@ const MENU: &str = "M4 6h16M4 12h16M4 18h16";
 const LIBRARY: &str = "M4 5h4v14H4zM8 5h4v14H8zM14 6l4-1 4 13-4 1z";
 const WATCHLIST: &str =
     "M3 12s3.3-6 9-6 9 6 9 6-3.3 6-9 6-9-6-9-6Zm11.5 0a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z";
-const SETTINGS: &str =
+pub(super) const SETTINGS: &str =
     "M4 7h5m4 0h7M4 12h10m4 0h2M4 17h2m4 0h10M9 5h4v4H9zM14 10h4v4h-4zM6 15h4v4H6z";
 const COVER: &str = "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 7a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z";
 const DOWNLOAD: &str = "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5";
@@ -68,8 +68,8 @@ pub(super) fn render(page: NavPage, watches: Option<&[Watch]>) -> impl IntoView 
                     aria-expanded="true" aria-controls="app-sidebar-watches" title="Toggle sidebar"
                     data-sidebar-toggle="">{icon(MENU).run()}</button>
                 <Link href="/".to_owned() class="app-name">
-                    <img src="/assets/librarian.svg" alt="" width="36" height="36" />
-                    <span>"Librarian"</span>
+                    <img src="/assets/kanade.svg" alt="" width="36" height="36" />
+                    <span>"kanade"</span>
                 </Link>
             </div>
             <div>

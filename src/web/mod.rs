@@ -144,13 +144,45 @@ pub fn router(state: App) -> Router {
         .route("/library/usage/history", get(usage::history))
         .route("/library/songs", get(player::songs))
         .route("/discover", get(discover::discover))
-        .route("/discover/artwork", get(discover::artwork))
+        .route("/discover/artwork", get(discover::collections::artwork))
+        .route(
+            "/discover/playlists/{key}",
+            get(discover::collections::generated_playlist),
+        )
+        .route(
+            "/discover/navidrome/{kind}/{id}",
+            get(discover::collections::remote_collection),
+        )
+        .route(
+            "/discover/deezer-albums/{id}",
+            get(discover::collections::deezer_album),
+        )
+        .route(
+            "/discover/albums/{key}/{generation}/{position}",
+            get(discover::collections::resolve_album),
+        )
+        .route(
+            "/discover/stream/{id}/listen",
+            post(discover::collections::listened),
+        )
+        .route(
+            "/discover/stream/{id}/annotations",
+            get(navidrome::remote_annotations).post(navidrome::edit_song),
+        )
+        .route("/discover/stream/{id}", get(discover::collections::stream))
+        .route(
+            "/discover/albums/{id}",
+            get(discover::preview::album).post(discover::preview::fetch_album),
+        )
         .route("/discover/{key}/generate", post(discover::regenerate))
         .route(
             "/discover/{key}/{generation}/{position}",
             post(discover::feedback),
         )
-        .route("/discover/artists/{key}", get(discover::artist))
+        .route(
+            "/discover/artists/{key}",
+            get(discover::preview::artist).post(discover::preview::fetch_artist),
+        )
         .route(
             "/settings/recommendations",
             get(discover::settings).post(discover::save),
@@ -191,7 +223,11 @@ pub fn router(state: App) -> Router {
         .route("/watches/sidebar", get(sidebar::watches_fragment))
         .route("/watch-status", get(watch_status))
         .route("/watches/{id}", get(watch::detail))
-        .route("/watches/{id}/related", get(discover::watch_artists))
+        .route("/watches/{id}/fetch", post(watch::fetch_preview))
+        .route(
+            "/watches/{id}/related",
+            get(discover::preview::watch_artists),
+        )
         .route("/watches/{id}/artist-metrics", get(watch::artist_metrics))
         .route("/watches/{id}/tracks", get(watch::statuses))
         .route("/watches/{id}/tracks/download", post(watch::download_all))
@@ -226,24 +262,19 @@ pub fn router(state: App) -> Router {
             get(|| async { asset("text/css; charset=utf-8", aikyatchi::STYLESHEET) }),
         )
         .route(
-            "/assets/audio-audit.css",
-            get(|| async {
-                asset(
-                    "text/css; charset=utf-8",
-                    include_str!("assets/audio-audit.css"),
-                )
-            }),
+            "/assets/kanade.css",
+            get(|| async { asset("text/css; charset=utf-8", include_str!("assets/kanade.css")) }),
         )
         .route(
             "/assets/aikyatchi.js",
             get(|| async { asset("text/javascript; charset=utf-8", aikyatchi::BROWSER_MODULE) }),
         )
         .route(
-            "/assets/audio-audit.js",
+            "/assets/kanade.js",
             get(|| async {
                 asset(
                     "text/javascript; charset=utf-8",
-                    include_str!("assets/audio-audit.js"),
+                    include_str!("assets/kanade.js"),
                 )
             }),
         )
@@ -275,8 +306,8 @@ pub fn router(state: App) -> Router {
             }),
         )
         .route(
-            "/assets/librarian.svg",
-            get(|| async { asset("image/svg+xml", include_str!("assets/librarian.svg")) }),
+            "/assets/kanade.svg",
+            get(|| async { asset("image/svg+xml", include_str!("assets/kanade.svg")) }),
         )
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .layer(DefaultBodyLimit::max(8 * 1024))
@@ -303,7 +334,7 @@ fn theme(headers: &HeaderMap) -> ThemeId {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|line| line.split(';'))
         .collect();
-    ["audio_audit_theme=", "release_watch_theme="]
+    ["kanade_theme=", "release_watch_theme="]
         .into_iter()
         .find_map(|prefix| {
             cookies
@@ -372,13 +403,13 @@ fn page_with_search(
                 <meta charset="utf-8" />
                 <meta name="viewport" content="width=device-width, initial-scale=1" />
                 <meta name="color-scheme" content=scheme(theme) />
-                <title>{format!("{title} | Librarian")}</title>
+                <title>{format!("{title} | kanade")}</title>
                 <script inner_html=include_str!("assets/initial-layout.js")></script>
-                <link rel="icon" href="/assets/librarian.svg" type="image/svg+xml" />
+                <link rel="icon" href="/assets/kanade.svg" type="image/svg+xml" />
                 <link rel="stylesheet" href="/assets/aikyatchi.css" />
-                <link rel="stylesheet" href="/assets/audio-audit.css" />
+                <link rel="stylesheet" href="/assets/kanade.css" />
                 <script type="module" src="/assets/aikyatchi.js"></script>
-                <script type="module" src="/assets/audio-audit.js"></script>
+                <script type="module" src="/assets/kanade.js"></script>
                 <script type="module" src="/assets/audio-player.js"></script>
             </head>
             <body>
@@ -939,7 +970,7 @@ async fn save_theme(headers: HeaderMap, Form(form): Form<ThemeForm>) -> Response
         );
     };
     let cookie = format!(
-        "audio_audit_theme={}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax",
+        "kanade_theme={}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax",
         selected.key()
     );
     let mut response = if headers

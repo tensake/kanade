@@ -277,10 +277,7 @@ fn scan(
             }
         };
         if !entry.file_type().is_file()
-            || entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".audio-audit-")
+            || entry.file_name().to_string_lossy().starts_with(".kanade-")
         {
             continue;
         }
@@ -357,7 +354,7 @@ mod tests {
         let old_time = SystemTime::now() - Duration::from_secs(4 * SECONDS_PER_DAY as u64);
         fs::File::open(&old)?.set_times(fs::FileTimes::new().set_modified(old_time))?;
         fs::write(root.join("song.lrc"), b"lyrics")?;
-        let quarantine = root.join(".audio-audit-doctor-duplicates");
+        let quarantine = root.join(".kanade-doctor-duplicates");
         fs::create_dir(&quarantine)?;
         fs::write(quarantine.join("copy.opus"), b"ignored")?;
         #[cfg(unix)]

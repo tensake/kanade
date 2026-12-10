@@ -102,7 +102,7 @@ async fn download_cover(catalog: &Catalog, album: &Album, folder: &Path) -> Resu
     }
     let image = catalog.cover_bytes(url).await?;
     let temp = tempfile::Builder::new()
-        .prefix(".audio-audit-")
+        .prefix(".kanade-")
         .tempdir_in(folder)?;
     let input = temp.path().join("image");
     let output = temp.path().join("cover.jpg");
@@ -179,7 +179,7 @@ fn write_lyrics(audio: &Path, folder: &Path, lyrics: &Lyrics) -> Result<()> {
         return Ok(());
     }
     let temp = tempfile::Builder::new()
-        .prefix(".audio-audit-")
+        .prefix(".kanade-")
         .tempdir_in(folder)?;
     let pending = temp.path().join("lyrics");
     fs::write(&pending, content)?;

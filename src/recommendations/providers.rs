@@ -62,9 +62,9 @@ impl Providers {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(8))
                 .user_agent(concat!(
-                    "AudioAudit/",
+                    "kanade/",
                     env!("CARGO_PKG_VERSION"),
-                    " (https://github.com/tensake/audio-audit)"
+                    " (https://github.com/tensake/kanade)"
                 ))
                 .build()?,
             slots: Arc::new(Semaphore::new(3)),
@@ -137,19 +137,6 @@ impl Providers {
         let u = url(base, path, params)?;
         self.cached(u.to_string(), 7 * DAY, self.request(u, None))
             .await
-    }
-    pub async fn identifies(&self, s: &Song, artist: &Artist) -> bool {
-        if artist.deezer > 0 {
-            return self
-                .dz_artist(s)
-                .await
-                .is_ok_and(|id| id == Some(artist.deezer));
-        }
-        self.yt_match(s)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|hit| !hit.channel.is_empty() && hit.channel == artist.channel)
     }
     async fn dz_artist(&self, s: &Song) -> Result<Option<u64>> {
         if s.deezer_artist > 0 {
@@ -275,6 +262,43 @@ impl Providers {
         out.truncate(12);
         out
     }
+    pub async fn deezer_album(&self, id: u64) -> Result<(String, String, Vec<Song>)> {
+        let path = format!("album/{id}");
+        let album = self.get(DZ, &path, &[]).await?;
+        let title = field(&album, "title");
+        let cover = field(&album, "cover_medium");
+        ensure!(!title.is_empty(), "Deezer omitted the album title");
+        let page_size = 100;
+        let tracks_path = format!("{path}/tracks");
+        let mut tracks = Vec::new();
+        for page in 0..100 {
+            let offset = (page * page_size).to_string();
+            let value = self
+                .get(DZ, &tracks_path, &[("index", &offset), ("limit", "100")])
+                .await?;
+            tracks.extend(
+                rows(&value["data"])
+                    .iter()
+                    .filter_map(dz_song)
+                    .map(|mut song| {
+                        song.album.clone_from(&title);
+                        song.art.clone_from(&cover);
+                        song.deezer_album = id;
+                        song
+                    }),
+            );
+            if value["next"].as_str().is_none() {
+                break;
+            }
+        }
+        Ok((title, cover, tracks))
+    }
+
+    pub async fn deezer_album_for_track(&self, track: u64) -> Result<Option<u64>> {
+        let result = self.get(DZ, &format!("track/{track}"), &[]).await?;
+        Ok(result["album"]["id"].as_u64())
+    }
+
     pub async fn yt_match(&self, s: &Song) -> Result<Option<Song>> {
         Ok(self.yt_matches(s).await?.into_iter().next())
     }
@@ -812,6 +836,7 @@ pub fn listen(e: &Value) -> Option<(i64, Song)> {
 fn dz_song(v: &Value) -> Option<Song> {
     let t = Song {
         deezer_artist: v["artist"]["id"].as_u64().unwrap_or_default(),
+        deezer_album: v["album"]["id"].as_u64().unwrap_or_default(),
         deezer: v["id"].as_u64()?.to_string(),
         artist: field(&v["artist"], "name"),
         title: field(v, "title"),

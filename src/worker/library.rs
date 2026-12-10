@@ -42,10 +42,7 @@ pub(super) fn library_entries(
     WalkDir::new(root).into_iter().filter_entry(|entry| {
         entry.depth() == 0
             || !(entry.file_type().is_dir()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".audio-audit-"))
+                && entry.file_name().to_string_lossy().starts_with(".kanade-"))
     })
 }
 
@@ -329,7 +326,7 @@ impl Library {
                 "--progress-delta",
                 "0.25",
                 "--progress-template",
-                "download:audio-audit:%(progress._percent_str)s",
+                "download:kanade:%(progress._percent_str)s",
                 "--quiet",
                 "--socket-timeout",
                 "30",
@@ -392,7 +389,7 @@ impl Library {
         let parent = dest.parent().context("Missing music destination")?;
         music_directory(&self.root, parent)?;
         let temp = tempfile::Builder::new()
-            .prefix(".audio-audit-")
+            .prefix(".kanade-")
             .tempdir_in(parent)?;
         let output = self.fetch_audio(&url, temp.path(), None, progress).await?;
         if !output.status.success() {
@@ -472,12 +469,12 @@ async fn read_download_output(
         let line = String::from_utf8_lossy(&buffer);
         if let Some(percent) = line
             .trim()
-            .strip_prefix("audio-audit:")
+            .strip_prefix("kanade:")
             .and_then(|line| line.strip_suffix('%'))
             && let Ok(value) = percent.trim().parse::<f64>()
             && value.is_finite()
         {
-            // Leave headroom while yt-dlp extracts audio and Librarian saves metadata.
+            // Leave headroom while yt-dlp extracts audio and kanade saves metadata.
             progress((value / 100.0).clamp(0.0, 0.97));
         } else if keep_errors && line.starts_with("ERROR:") && errors.is_empty() {
             errors.extend(line.chars().take(4096));

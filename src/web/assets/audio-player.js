@@ -3,18 +3,30 @@ import { mountSongAnnotations } from "./song-annotations.js";
 const panel = document.querySelector("[data-audio-player]");
 if (panel) mountPlayer(panel);
 
-document.addEventListener("error", event => {
-    const image = event.target;
+function recoverArtwork(image) {
     if (!(image instanceof HTMLImageElement) || !image.hasAttribute("data-song-artwork")) return;
     const fallback = image.dataset.artworkFallback;
-    if (fallback) {
+    const video = image.dataset.videoArtwork;
+    if (fallback && image.getAttribute("src") !== fallback) {
         delete image.dataset.artworkFallback;
         image.dataset.localArtwork = "";
         image.src = fallback;
+    } else if (video && image.getAttribute("src") !== video) {
+        delete image.dataset.videoArtwork;
+        image.removeAttribute("data-local-artwork");
+        image.src = video;
     } else {
         image.hidden = true;
     }
-}, true);
+}
+document.addEventListener("error", event => recoverArtwork(event.target), true);
+function recoverLoadedArtwork() {
+    for (const image of document.querySelectorAll("img[data-song-artwork][src]")) {
+        if (image.complete && !image.naturalWidth) recoverArtwork(image);
+    }
+}
+recoverLoadedArtwork();
+window.addEventListener("kanade:navigated", recoverLoadedArtwork);
 
 function mountPlayer(panel) {
     const audio = panel.querySelector("audio");
@@ -39,8 +51,8 @@ function mountPlayer(panel) {
     const loadAnnotations = mountSongAnnotations(annotations);
     const shuffleButton = control("Shuffle");
     const repeatButton = control("Repeat queue");
-    const storageKey = "audio-audit.playback";
-    const volumeKey = "audio-audit.volume";
+    const storageKey = "kanade.playback";
+    const volumeKey = "kanade.volume";
     const mediaSession = navigator.mediaSession;
     const volumeCurve = Math.log(100);
     const volumeScale = Math.expm1(volumeCurve);
@@ -86,7 +98,7 @@ function mountPlayer(panel) {
 
     function reportNavidrome(state, { force = false, final = false } = {}) {
         const url = current?.url;
-        if (!url || (!force && (state === navidromeState || (state !== "playing" && !navidromeState)))) return;
+        if (!url?.startsWith("/library/audio/") || (!force && (state === navidromeState || (state !== "playing" && !navidromeState)))) return;
         navidromeState = state === "stopped" ? undefined : state;
         const body = JSON.stringify({
             state, position_ms: Math.max(0, Math.round(audio.currentTime * 1000)), rate: audio.playbackRate,
@@ -187,6 +199,7 @@ function mountPlayer(panel) {
         }
         if (!current) return;
         for (const link of document.querySelectorAll(`[data-play-track][href="${CSS.escape(current.url)}"]`)) {
+            if (current.queueKey && trackFromLink(link)?.queueKey !== current.queueKey) continue;
             link.setAttribute("aria-current", "true");
         }
     }
@@ -316,7 +329,7 @@ function mountPlayer(panel) {
     }
 
     function choose(track, autoplay = true, from = 0) {
-        const changed = current?.url !== track.url;
+        const changed = trackKey(current) !== trackKey(track);
         if (changed) {
             reportNavidrome("stopped");
             reportedTrack = undefined;
@@ -340,7 +353,7 @@ function mountPlayer(panel) {
     function setOrder(track) {
         order = [...queue];
         if (!shuffle) return;
-        order = order.filter(entry => entry.url !== track.url);
+        order = order.filter(entry => trackKey(entry) !== trackKey(track));
         for (let index = order.length - 1; index > 0; index--) {
             const pick = Math.floor(Math.random() * (index + 1));
             [order[index], order[pick]] = [order[pick], order[index]];
@@ -350,13 +363,13 @@ function mountPlayer(panel) {
 
     function advance(direction, ended = false) {
         if (!current) return;
-        const index = order.findIndex(track => track.url === current.url) + direction;
+        const index = order.findIndex(track => trackKey(track) === trackKey(current)) + direction;
         if (ended && index === order.length && !repeat) {
             pause();
             return;
         }
         const track = order.at((index + order.length) % order.length);
-        if (track?.url === current.url && ended) {
+        if (trackKey(track) === trackKey(current) && ended) {
             audio.currentTime = 0;
             play();
         } else if (track) {
@@ -364,15 +377,24 @@ function mountPlayer(panel) {
         }
     }
 
+    function trackKey(track) {
+        return track?.queueKey ?? track?.url;
+    }
+
     function validTrack(track) {
-        return track && typeof track.url === "string" && /^\/library\/audio\/[A-Za-z0-9_-]+$/.test(track.url)
+        return track && typeof track.url === "string"
+            && /^(?:\/library\/audio\/[A-Za-z0-9_-]+|\/discover\/stream\/(?:[A-Za-z0-9]|%[A-Fa-f0-9]{2})+)$/.test(track.url)
+            && (track.queueKey === undefined || typeof track.queueKey === "string")
             && typeof track.title === "string" && typeof track.artist === "string" && typeof track.mime === "string";
     }
 
     function trackFromLink(link) {
         const cover = link.parentElement.querySelector("[data-song-artwork]:not([hidden])");
+        const url = link.getAttribute("href");
+        const position = link.closest("[data-playlist-position]")?.dataset.playlistPosition;
         const track = {
-            url: link.getAttribute("href"),
+            url,
+            queueKey: position === undefined ? undefined : `${location.pathname}:${position}:${url}`,
             title: link.dataset.title,
             artist: link.dataset.artist ?? "",
             album: link.dataset.album ?? "",
@@ -385,7 +407,7 @@ function mountPlayer(panel) {
     audio.addEventListener("playing", () => {
         reportNavidrome("playing");
         const url = current?.url;
-        if (!url || reportedTrack === url) return;
+        if (!url?.startsWith("/library/audio/") || reportedTrack === url) return;
         reportedTrack = url;
         playbackReport = playbackReport.then(async () => {
             try {
@@ -393,7 +415,7 @@ function mountPlayer(panel) {
                     method: "POST", keepalive: true, signal: AbortSignal.timeout(5000),
                 });
                 if (!response.ok) throw new Error("Could not record playback");
-                if (response.status === 200) window.dispatchEvent(new Event("audio-audit:watch-played"));
+                if (response.status === 200) window.dispatchEvent(new Event("kanade:watch-played"));
             } catch {
                 if (reportedTrack === url) reportedTrack = undefined;
             }
@@ -413,11 +435,11 @@ function mountPlayer(panel) {
         event.preventDefault();
         origin = link;
         const links = link.closest("[data-player-queue]")?.querySelectorAll("[data-play-track][href]") ?? [link];
-        queue = [...new Map(Array.from(links, trackFromLink).filter(Boolean).map(item => [item.url, item])).values()];
+        queue = [...new Map(Array.from(links, trackFromLink).filter(Boolean).map(item => [trackKey(item), item])).values()];
         setOrder(track);
         choose(track);
     });
-    window.addEventListener("audio-audit:navigated", syncRows);
+    window.addEventListener("kanade:navigated", syncRows);
 
     for (const event of ["timeupdate", "durationchange", "seeked"]) audio.addEventListener(event, syncTime);
     for (const event of ["progress", "durationchange"]) audio.addEventListener(event, syncBuffered);
@@ -528,9 +550,9 @@ function mountPlayer(panel) {
     try {
         if (validTrack(saved?.current)) {
             queue = Array.isArray(saved.queue) ? saved.queue.filter(validTrack) : [];
-            if (!queue.some(track => track.url === saved.current.url)) queue.unshift(saved.current);
-            const allowed = new Set(queue.map(track => track.url));
-            order = Array.isArray(saved.order) ? saved.order.filter(track => validTrack(track) && allowed.has(track.url)) : [];
+            if (!queue.some(track => trackKey(track) === trackKey(saved.current))) queue.unshift(saved.current);
+            const allowed = new Set(queue.map(trackKey));
+            order = Array.isArray(saved.order) ? saved.order.filter(track => validTrack(track) && allowed.has(trackKey(track))) : [];
             if (order.length !== queue.length) order = [...queue];
             shuffle = saved.shuffle === true;
             repeat = saved.repeat === true;

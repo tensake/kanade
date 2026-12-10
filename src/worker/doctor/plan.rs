@@ -163,11 +163,10 @@ fn destination(root: &Path, options: &Options, song: &Song) -> Result<PathBuf> {
             (song.folder_artist(), &song.album, &song.title)
     {
         let relative = render_layout(layout, artist, album, title, song.number)?;
-        if relative.components().any(|part| {
-            part.as_os_str()
-                .to_string_lossy()
-                .starts_with(".audio-audit-")
-        }) {
+        if relative
+            .components()
+            .any(|part| part.as_os_str().to_string_lossy().starts_with(".kanade-"))
+        {
             bail!("Folder layout uses a reserved name");
         }
         let mut path = root.join(relative).into_os_string();
@@ -194,7 +193,7 @@ pub(super) fn analyze(
             path.strip_prefix(root).is_ok_and(|relative| {
                 relative.components().all(|part| {
                     matches!(part, std::path::Component::Normal(name)
-                    if !name.to_string_lossy().starts_with(".audio-audit-"))
+                    if !name.to_string_lossy().starts_with(".kanade-"))
                 })
             }) && audio_path(path)
                 && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())

@@ -76,7 +76,7 @@ pub(super) async fn page_view(
                         <Link href=href class="library-watch-card">
                             <span class="library-watch-cover" data-kind=kind>
                                 {artwork.map(|url| view! {
-                                    <img src=url alt="" width="240" height="240" loading="lazy" referrerpolicy="no-referrer" />
+                                    <img data-song-artwork="" src=url alt="" width="240" height="240" loading="lazy" referrerpolicy="no-referrer" />
                                 })}
                             </span>
                             <span class="library-watch-name" title=name>{name.clone()}</span>

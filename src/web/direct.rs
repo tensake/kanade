@@ -35,13 +35,23 @@ fn render(
                 (false, true) => "Covers",
                 (false, false) => "Audio only",
             };
-            let tracks = preview.tracks.iter().map(|track| view! {
+            let tracks = preview.tracks.iter().map(|track| {
+                let video = super::player::video_thumbnail(&track.item.track.video);
+                let primary = track.item.album.thumbnail.as_ref().or(track.item.album.cover.as_ref()).map(ToString::to_string);
+                let fallback = primary.as_ref().and(video.clone());
+                view! {
                 <li>
-                    <strong>{track.item.track.title.clone()}</strong>
+                    <span class="direct-track-title">
+                        <span class="track-thumbnail">
+                            {primary.or(video).map(|src| view! {<img data-song-artwork="" data-video-artwork=fallback
+                                src=src alt="" width="48" height="48" loading="lazy" referrerpolicy="no-referrer" />})}
+                        </span>
+                        <strong>{track.item.track.title.clone()}</strong>
+                    </span>
                     <span>{track.item.album.title.clone()}</span>
                     <span>{if track.existing { "Already in library" } else { "Install" }}</span>
                 </li>
-            }).collect_view();
+            }}).collect_view();
             let warnings = preview.warnings.iter().cloned().map(|warning| view! { <li>{warning}</li> }).collect_view();
             view! {
                 <Section title=preview.title.clone() class="direct-preview" flush=true>

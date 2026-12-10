@@ -93,7 +93,7 @@ async fn render(
                     <input class="ak-input" name="path_prefix" value=prefix maxlength="1024" placeholder="/music"
                         spellcheck="false" aria-describedby="navidrome-path-hint" />
                 </Field>
-                <Checkbox name="report_playback" label="Show Audio Audit playback in Navidrome’s Now Playing" checked=playback />
+                <Checkbox name="report_playback" label="Show kanade playback in Navidrome’s Now Playing" checked=playback />
                 <Button kind=ButtonType::Submit icon=icon(SAVE)>"Test connection and save"</Button>
             </form>
             {configured.then(|| view! {
@@ -182,6 +182,13 @@ pub(super) async fn edit_annotation(
             .edit_annotation(&app.usage, &token, edit)
             .await,
     )
+}
+
+pub(super) async fn remote_annotations(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if id.is_empty() || id.len() > 256 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    annotation_response(app.navidrome.remote_song_annotations(&id).await)
 }
 
 pub(super) async fn edit_song(
