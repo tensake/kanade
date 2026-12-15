@@ -3,6 +3,7 @@
 /data/
 /.env
 /.env.*
+!/.env.example
 /.agents/
 /.aws/
 /.codex/

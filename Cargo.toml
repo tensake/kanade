@@ -2,6 +2,9 @@
 name = "kanade"
 version = "0.4.2"
 edition = "2024"
+description = "A self-hosted Navidrome companion for music discovery, release tracking and library care"
+repository = "https://github.com/tensake/kanade"
+readme = "README.md"
 
 [dependencies]
 aikyatchi = { git = "https://github.com/kouzan-org/aikyatchi", rev = "33d994020805d06adfbf831b9698cf7bf09f8ca3", features = ["ssr"] }
