@@ -121,10 +121,9 @@ fn score(expected: &Song, candidate: &Song, artist_alias: bool) -> Option<(bool,
     }
     let duration = (expected.duration > 0 && candidate.duration > 0)
         .then(|| expected.duration.abs_diff(candidate.duration));
-    if duration.is_none_or(|offset| offset > if album { 4 } else { 2 }) {
-        if duration.is_some() || !artist || !album {
-            return None;
-        }
+    let tolerance = if album { 4 } else { 2 };
+    if duration.map_or(!artist || !album, |offset| offset > tolerance) {
+        return None;
     }
     Some((
         false,
@@ -150,7 +149,7 @@ pub(super) fn youtube_matches(expected: &Song, candidates: Vec<Song>) -> Vec<Son
             ))
         })
         .collect();
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
     let Some((best, first)) = candidates.first() else {
         return Vec::new();
     };
