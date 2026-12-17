@@ -27,7 +27,7 @@ use crate::{
 };
 use tokio_rusqlite::{
     Connection,
-    rusqlite::{OptionalExtension, Row, TransactionBehavior, params},
+    rusqlite::{OpenFlags, OptionalExtension, Row, TransactionBehavior, params},
 };
 
 pub(crate) const PAGE_SIZE: i64 = 24;
@@ -124,20 +124,32 @@ fn now() -> i64 {
 impl Store {
     pub async fn open(data: &Path) -> Result<Self> {
         let db_path = data.join("kanade.sqlite3");
-        let old_db = data.join("release-watch.sqlite3");
-        if !db_path.try_exists()? && old_db.try_exists()? {
-            let staged = tempfile::NamedTempFile::new_in(data)?;
-            let destination = staged
-                .path()
-                .to_str()
-                .context("Invalid database path")?
-                .to_owned();
-            let original = Connection::open(old_db).await?;
-            original
-                .call(move |db| db.execute("VACUUM INTO ?", [destination]))
-                .await?;
-            original.close().await?;
-            staged.persist_noclobber(&db_path)?;
+        if !db_path.try_exists()? {
+            // Audio Audit itself copied Release Watch's database when upgrading, so
+            // both names can coexist. The newer name is its active database.
+            for name in ["audio-audit.sqlite3", "release-watch.sqlite3"] {
+                let old_db = data.join(name);
+                if !old_db.try_exists()? {
+                    continue;
+                }
+                let staged = tempfile::NamedTempFile::new_in(data)?;
+                let destination = staged
+                    .path()
+                    .to_str()
+                    .context("Invalid database path")?
+                    .to_owned();
+                let original =
+                    Connection::open_with_flags(&old_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .await
+                        .with_context(|| format!("Open legacy database {}", old_db.display()))?;
+                original
+                    .call(move |db| db.execute("VACUUM INTO ?", [destination]))
+                    .await
+                    .with_context(|| format!("Copy legacy database {}", old_db.display()))?;
+                original.close().await?;
+                staged.persist_noclobber(&db_path)?;
+                break;
+            }
         }
         #[cfg(unix)]
         {
@@ -738,6 +750,99 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy_audio_audit_fixture(path: &Path, label: &str) -> Result<Vec<u8>> {
+        let db = tokio_rusqlite::rusqlite::Connection::open(path)?;
+        db.execute_batch(include_str!(
+            "../tests/fixtures/audio-audit-v0.4.2-schema.sql"
+        ))?;
+        db.execute(
+            "INSERT INTO watches (id, label, url, enabled, status, phase, interval_minutes)
+             VALUES (1, ?1, 'https://music.youtube.com/@FixtureMusic', 0, 'Paused', 'paused', 90)",
+            [label],
+        )?;
+        db.execute(
+            "INSERT INTO download_settings (id, format, layout, cover, lyrics)
+             VALUES (1, 'flac', '{artist}/{song}', 0, 1)",
+            [],
+        )?;
+        db.close().map_err(|(_, error)| error)?;
+        Ok(fs::read(path)?)
+    }
+
+    #[tokio::test]
+    async fn copies_the_audio_audit_database_without_mutating_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let audio_audit = dir.path().join("audio-audit.sqlite3");
+        let audio_audit_bytes = legacy_audio_audit_fixture(&audio_audit, "Fixture watch")?;
+        let store = Store::open(dir.path()).await?;
+        let watch = store
+            .watch(1)
+            .await?
+            .context("Migrated Audio Audit watch")?;
+        assert_eq!(watch.label, "Fixture watch");
+        assert_eq!(watch.interval_minutes, 90);
+        assert!(!watch.enabled);
+
+        let settings = store.download_settings().await?;
+        assert!(settings.format == AudioFormat::Flac);
+        assert_eq!(settings.layout, "{artist}/{song}");
+        assert!(!settings.sidecars.cover && settings.sidecars.lyrics);
+        assert_eq!(fs::read(&audio_audit)?, audio_audit_bytes);
+
+        store
+            .save(
+                Some(1),
+                "Changed in Kanade".into(),
+                watch.url,
+                false,
+                false,
+                None,
+            )
+            .await?;
+        drop(store);
+        let store = Store::open(dir.path()).await?;
+        assert_eq!(store.watch(1).await?.unwrap().label, "Changed in Kanade");
+        assert_eq!(fs::read(audio_audit)?, audio_audit_bytes);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keeps_legacy_fallback_and_prefers_the_more_recent_brand() -> Result<()> {
+        for has_audio_audit in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let release_watch = dir.path().join("release-watch.sqlite3");
+            let old_bytes = legacy_audio_audit_fixture(&release_watch, "Older watch")?;
+            let audio_audit = dir.path().join("audio-audit.sqlite3");
+            let new_bytes = has_audio_audit
+                .then(|| legacy_audio_audit_fixture(&audio_audit, "Newer watch"))
+                .transpose()?;
+            let store = Store::open(dir.path()).await?;
+            let expected = if has_audio_audit {
+                "Newer watch"
+            } else {
+                "Older watch"
+            };
+            assert_eq!(store.watch(1).await?.unwrap().label, expected);
+            assert_eq!(fs::read(release_watch)?, old_bytes);
+            if let Some(bytes) = new_bytes {
+                assert_eq!(fs::read(audio_audit)?, bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn does_not_replace_a_corrupt_legacy_database_with_an_empty_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = dir.path().join("audio-audit.sqlite3");
+        let bytes = b"intentionally invalid SQLite fixture";
+        fs::write(&legacy, bytes)?;
+        assert!(Store::open(dir.path()).await.is_err());
+        assert!(!dir.path().join("kanade.sqlite3").exists());
+        assert_eq!(fs::read(legacy)?, bytes);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn original_is_the_new_default_and_explicit_formats_survive_restart() -> Result<()> {

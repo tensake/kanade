@@ -114,12 +114,11 @@ OpenSSL 3. Follow [first sign-in](#first-sign-in), then
 1. Stop Audio Audit. Back up the **whole data directory** and your music
    before upgrading. For Compose, note your previous project name with
    `docker compose ls` and keep the `watcher-data` volume.
-2. In the data directory, if `audio-audit.sqlite3` exists and `kanade.sqlite3`
-   does not, make a copy with SQLite:
-
-   ```sh
-   sqlite3 audio-audit.sqlite3 ".backup 'kanade.sqlite3'"
-   ```
+2. On first start, kanade copies `audio-audit.sqlite3` into
+   `kanade.sqlite3` if a kanade database does not already exist. For older
+   installations, it can copy `release-watch.sqlite3` instead; if both
+   legacy files exist, it uses `audio-audit.sqlite3`. It leaves the
+   legacy databases in place and never overwrites an existing kanade database.
 
 3. If present, rename `.audio-audit-doctor-duplicates` in the music
    directory to `.kanade-doctor-duplicates`. Keep the same music mount so
