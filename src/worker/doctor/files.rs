@@ -176,6 +176,7 @@ async fn convert(
         "1",
     ]);
     match format {
+        AudioFormat::Original => bail!("Select an output format to convert audio"),
         AudioFormat::Flac => {
             command.args(["-c:a", "flac"]);
         }
@@ -217,6 +218,7 @@ fn write_tags(
     if let Some(format) = format {
         let original = tags(source)?;
         let kind = match format {
+            AudioFormat::Original => tag.tag_type(),
             AudioFormat::Mp3 => TagType::Id3v2,
             AudioFormat::M4a => TagType::Mp4Ilst,
             AudioFormat::Flac | AudioFormat::Opus => TagType::VorbisComments,

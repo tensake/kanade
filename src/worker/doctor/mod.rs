@@ -97,7 +97,7 @@ impl Options {
         lyrics: bool,
         deduplicate: bool,
     ) -> Result<Self> {
-        let keep = format == "keep";
+        let keep = matches!(format, "keep" | "original");
         let settings = DownloadSettings::new(
             if keep { "mp3" } else { format },
             if sort {

@@ -352,41 +352,30 @@ async fn prepare_recording(
         .next()
         .context("No verified track")?;
     let item = &entry.item;
-    let audio = |path| {
-        crate::worker::playback::audio_url(&library.root, path)
-            .context("Unsupported recording path")
+    let trial = crate::worker::direct::Trial {
+        owner: scope.to_owned(),
+        kind,
+        layout: temporary.layout,
+        destination: library.destination_stem(
+            &item.album,
+            &item.track,
+            &item.artists,
+            item.number,
+        )?,
     };
     if let Some(existing) = &entry.existing_path {
+        trial.record(&app.store, &staged, item, existing).await?;
         return Ok(PreparedRecording {
             video: candidate.video,
-            audio: audio(existing)?,
+            audio: crate::worker::playback::audio_url(&library.root, existing)
+                .context("Unsupported recording path")?,
             download: None,
         });
     }
-    let destination = |from: &crate::worker::Library| {
-        from.destination(&item.album, &item.track, &item.artists, item.number)
-    };
-    let staged_path = destination(&staged)?;
-    let permanent_path = destination(library)?;
-    let relative = |path: &std::path::Path| -> Result<String> {
-        Ok(path
-            .strip_prefix(&library.root)?
-            .to_str()
-            .context("Unsupported recording path")?
-            .into())
-    };
-    app.store
-        .rec_trial(
-            scope.into(),
-            kind,
-            relative(&staged_path)?,
-            relative(&permanent_path)?,
-        )
-        .await?;
-    entry.layout = Some(temporary.layout);
+    entry.trial = Some(trial);
     Ok(PreparedRecording {
         video: candidate.video,
-        audio: audio(&staged_path)?,
+        audio: String::new(),
         download: Some(entry),
     })
 }
@@ -430,6 +419,24 @@ async fn reconcile(
     if j.generation == 0 {
         return Ok(());
     }
+    let trials: std::collections::HashMap<_, _> = if k.external() {
+        app.store
+            .rec_trials(scope.into(), k)
+            .await?
+            .into_iter()
+            .filter_map(|(path, _)| {
+                let relative = std::path::Path::new(&path);
+                let video = relative.iter().nth(2)?.to_str()?.to_owned();
+                let url = crate::worker::playback::audio_url(
+                    &app.music_root,
+                    &app.music_root.join(relative),
+                )?;
+                Some((video, url))
+            })
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut changed = false;
     let mut scan = false;
     for s in &mut j.playlist.tracks {
@@ -442,6 +449,12 @@ async fn reconcile(
                 j.synced = false;
             }
             continue;
+        }
+        if s.matched_audio.is_empty()
+            && let Some(audio) = trials.get(&s.video)
+        {
+            s.matched_audio.clone_from(audio);
+            changed = true;
         }
         let existing = (!s.matched_audio.is_empty())
             .then(|| {

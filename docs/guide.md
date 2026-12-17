@@ -42,10 +42,19 @@ The **Downloads** section shows progress and lets you cancel queued or
 active jobs. On an artist page, **Similar Artists** links to related
 profiles. You can watch a profile when kanade finds its YouTube Music channel.
 
+Spotify and SoundCloud artist, album and song links can be looked up from
+**Direct Download**. Choose a YouTube Music match, search by name, or use
+the offered source fallback. For watches, use an artist or album link;
+individual songs are one-off downloads. Without a close YouTube Music
+match, a SoundCloud link may go directly to its download preview.
+
 ### Formats, covers and lyrics
 
-Under **Settings → Downloads**, choose MP3, M4A, Opus or FLAC. The default
-is MP3 with the layout `{artist}/{album}/{song}`. With covers and lyrics
+Under **Settings → Downloads**, choose Original, MP3, M4A, Opus or FLAC.
+New installations default to Original and `{artist}/{album}/{song}`.
+Original keeps the best supported audio stream without re-encoding it;
+it may repackage the stream in an audio-only container. Existing format
+choices are preserved. With covers and lyrics
 enabled, an album folder might look like this:
 
 ```text

@@ -176,6 +176,20 @@ pub(super) fn youtube_matches(expected: &Song, candidates: Vec<Song>) -> Vec<Son
         .collect()
 }
 
+pub(super) fn unique_recording(expected: &Song, candidates: Vec<Song>) -> Option<Song> {
+    let wanted = title_parts(&expected.title);
+    let mut videos = BTreeSet::new();
+    let mut matches = candidates.into_iter().filter(|song| {
+        let found = title_parts(&song.title);
+        !wanted.is_disjoint(&found)
+            && editions(&wanted) == editions(&found)
+            && same_artist(expected, song)
+            && videos.insert(song.video.clone())
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 pub(super) fn library_match(expected: &Song, candidates: &[Song]) -> Option<usize> {
     let mut best = None;
     let mut tied = false;
@@ -311,6 +325,22 @@ mod tests {
         let results = youtube_matches(&expected, vec![cover, alias, original.clone()]);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].video, original.video);
+    }
+
+    #[test]
+    fn unknown_duration_requires_one_recording_with_the_same_credits_and_edition() {
+        let expected = song("Speechless", "S3RL", "", 0, "");
+        let same = song("Speechless", "S3RL", "", 199, "JYnzJ4xxpoQ");
+        let remix = song("Speechless (Remix)", "S3RL", "", 172, "yDb3HpGDWFM");
+        let other = song("Speechless", "Other Artist", "", 199, "mnWcKMNxiOM");
+        assert_eq!(
+            unique_recording(&expected, vec![other, remix, same.clone(), same.clone()])
+                .unwrap()
+                .video,
+            same.video
+        );
+        let alternative = song("Speechless", "S3RL", "", 231, "o16nGN4E_rw");
+        assert!(unique_recording(&expected, vec![same, alternative]).is_none());
     }
 
     #[test]

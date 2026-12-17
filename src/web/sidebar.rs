@@ -7,7 +7,7 @@ use axum::{
 use leptos::prelude::*;
 
 use super::progress::TaskProgress;
-use super::{ACCOUNT, App, DOCTOR, Source, Store, Watch, icon, watch_kind, watch_name};
+use super::{ACCOUNT, App, DOCTOR, Store, Watch, icon, watch_kind, watch_name};
 
 const MENU: &str = "M4 6h16M4 12h16M4 18h16";
 const LIBRARY: &str = "M4 5h4v14H4zM8 5h4v14H8zM14 6l4-1 4 13-4 1z";
@@ -112,7 +112,7 @@ fn watch_navigation(active_watch: Option<i64>, watches: Option<&[Watch]>) -> imp
         let id = watch.id;
         let name = watch_name(watch);
         let title = name.clone();
-        let kind = watch_kind(Source::parse(&watch.url).ok().as_ref());
+        let kind = watch_kind(&watch.url);
         view! {
             <li>
                 <a href=format!("/watches/{id}") title=title data-ak-nav-item="" draggable="false"

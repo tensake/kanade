@@ -7,8 +7,6 @@ use axum::{
 };
 use leptos::prelude::*;
 
-use crate::catalog::source::Source;
-
 use super::usage::{self, UsageQuery};
 use super::{App, NavPage, internal_error, page, theme, watch_kind, watch_name};
 
@@ -68,7 +66,7 @@ pub(super) async fn page_view(
         } else {
             let cards = watches.iter().map(|watch| {
                 let name = watch_name(watch);
-                let kind = watch_kind(Source::parse(&watch.url).ok().as_ref());
+                let kind = watch_kind(&watch.url);
                 let href = format!("/watches/{}", watch.id);
                 let artwork = watch.artwork.clone();
                 view! {

@@ -371,6 +371,7 @@ mod tests {
                 thumbnail: None,
             },
             track: Track {
+                soundcloud: None,
                 video: "fixture0001".into(),
                 title: "Song".into(),
                 artists: vec![],

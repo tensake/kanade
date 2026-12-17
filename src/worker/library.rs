@@ -12,7 +12,7 @@ use lofty::{
     config::{ParseOptions, WriteOptions},
     file::TaggedFileExt,
     probe::Probe,
-    tag::{Accessor, ItemKey, Tag, TagExt, TagType},
+    tag::{Accessor, ItemKey, Tag, TagExt},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
@@ -34,6 +34,24 @@ pub(super) fn audio_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| AUDIO.iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
+}
+
+pub(crate) fn append_extension(stem: &Path, extension: &str) -> PathBuf {
+    let mut path = stem.as_os_str().to_owned();
+    path.push(".");
+    path.push(extension);
+    path.into()
+}
+
+pub(super) fn audio_at_stem(stem: &Path) -> Option<PathBuf> {
+    let parent = stem.parent()?;
+    if parent.canonicalize().ok().as_deref() != Some(parent) {
+        return None;
+    }
+    AUDIO
+        .iter()
+        .map(|ext| append_extension(stem, ext))
+        .find(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()))
 }
 
 pub(super) fn library_entries(
@@ -155,8 +173,8 @@ impl LibraryIndex {
         Ok(self)
     }
 
-    pub fn exists(&self, dest: &Path, album: &Album, track: &Track, artists: &[Credit]) -> bool {
-        self.stems.contains_key(&dest.with_extension(""))
+    pub fn exists(&self, stem: &Path, album: &Album, track: &Track, artists: &[Credit]) -> bool {
+        self.stems.contains_key(stem)
             || artists.iter().chain(&album.artists).any(|credit| {
                 self.locations
                     .contains_key(&key(&credit.name, &album.title, &track.title))
@@ -188,17 +206,13 @@ impl LibraryIndex {
 
     pub fn existing_file(
         &self,
-        dest: &Path,
+        stem: &Path,
         album: &Album,
         track: &Track,
         artists: &[Credit],
     ) -> Option<&Path> {
         self.matched_file(album, track, artists)
-            .or_else(|| {
-                self.stems
-                    .get(&dest.with_extension(""))
-                    .map(PathBuf::as_path)
-            })
+            .or_else(|| self.stems.get(stem).map(PathBuf::as_path))
             .or_else(|| {
                 artists.iter().chain(&album.artists).find_map(|credit| {
                     self.locations
@@ -224,13 +238,13 @@ impl LibraryIndex {
 
     pub fn sidecar_file(
         &self,
-        dest: &Path,
+        stem: &Path,
         album: &Album,
         track: &Track,
         artists: &[Credit],
     ) -> Option<&Path> {
         self.matched_file(album, track, artists).or_else(|| {
-            let path = self.stems.get(&dest.with_extension(""))?;
+            let path = self.stems.get(stem)?;
             self.files
                 .get(path)
                 .is_none_or(|cached| cached.identities.is_empty())
@@ -280,7 +294,7 @@ impl Library {
         self.settings = settings;
     }
 
-    pub fn destination(
+    pub fn destination_stem(
         &self,
         album: &Album,
         track: &Track,
@@ -289,17 +303,13 @@ impl Library {
     ) -> Result<PathBuf> {
         let artist =
             folder_artist(album, artists).context("YouTube Music album has no primary artist")?;
-        let mut destination = self.root.join(render_layout(
+        Ok(self.root.join(render_layout(
             &self.settings.layout,
             artist,
             &album.title,
             &track.title,
             number,
-        )?);
-        destination
-            .as_mut_os_string()
-            .push(format!(".{}", self.settings.format.extension()));
-        Ok(destination)
+        )?))
     }
 
     async fn fetch_audio(
@@ -309,6 +319,7 @@ impl Library {
         cookies: Option<&Path>,
         progress: &(dyn Fn(f64) + Sync),
     ) -> Result<std::process::Output> {
+        let (selector, audio_format) = downloader_formats(self.settings.format);
         let mut command = Command::new("yt-dlp");
         if let Some(cookies) = cookies {
             command.arg("--cookies").arg(cookies);
@@ -330,13 +341,8 @@ impl Library {
                 "--quiet",
                 "--socket-timeout",
                 "30",
-                "-f",
-                "bestaudio/best",
-                "-x",
-                "--audio-format",
-                self.settings.format.extension(),
-                "-o",
             ])
+            .args(["-f", &selector, "-x", "--audio-format", audio_format, "-o"])
             .arg(directory.join("track.%(ext)s"))
             .arg("--")
             .arg(url)
@@ -378,15 +384,21 @@ impl Library {
 
     pub async fn install(
         &self,
-        dest: &Path,
+        stem: &Path,
         album: &Album,
         track: &Track,
         artists: &[Credit],
         number: u32,
         progress: &(dyn Fn(f64) + Sync),
-    ) -> Result<bool> {
-        let url = format!("https://www.youtube.com/watch?v={}", track.video);
-        let parent = dest.parent().context("Missing music destination")?;
+    ) -> Result<(PathBuf, bool)> {
+        let soundcloud = track
+            .soundcloud
+            .as_deref()
+            .and_then(crate::catalog::secondary::Link::soundcloud_track);
+        let url = soundcloud
+            .clone()
+            .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={}", track.video));
+        let parent = stem.parent().context("Missing music destination")?;
         music_directory(&self.root, parent)?;
         let temp = tempfile::Builder::new()
             .prefix(".kanade-")
@@ -398,9 +410,10 @@ impl Library {
                 .lines()
                 .find(|line| line.starts_with("ERROR:"))
                 .unwrap_or("yt-dlp failed");
-            if !detail
-                .to_ascii_lowercase()
-                .contains("sign in to confirm your age")
+            if soundcloud.is_some()
+                || !detail
+                    .to_ascii_lowercase()
+                    .contains("sign in to confirm your age")
             {
                 bail!("{detail}");
             }
@@ -423,37 +436,78 @@ impl Library {
             }
         }
 
-        let audio = temp
-            .path()
-            .join(format!("track.{}", self.settings.format.extension()));
-        let mut tags = Tag::new(match self.settings.format {
-            AudioFormat::Mp3 => TagType::Id3v2,
-            AudioFormat::M4a => TagType::Mp4Ilst,
-            AudioFormat::Flac | AudioFormat::Opus => TagType::VorbisComments,
-        });
-        tags.set_artist(
-            artists
-                .iter()
-                .map(|a| a.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        tags.insert_text(
-            ItemKey::AlbumArtist,
-            folder_artist(album, artists)
-                .context("YouTube Music album has no primary artist")?
-                .to_owned(),
-        );
-        tags.set_album(album.title.clone());
-        tags.set_title(track.title.clone());
-        tags.set_track(number);
-        tags.save_to_path(&audio, WriteOptions::default())
-            .context("Write audio tags")?;
-        match fs::hard_link(audio, dest) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => Err(error).context("Publish the tagged music file"),
+        publish_audio(temp.path(), stem, album, track, artists, number)
+    }
+}
+
+fn downloader_formats(format: AudioFormat) -> (String, &'static str) {
+    // yt-dlp can package these codecs as audio without re-encoding the stream.
+    const COPYABLE_AUDIO: &str = "[acodec~='^(opus|vorbis|mp4a|aac|flac|mp3)']";
+    let original = format == AudioFormat::Original;
+    let selector = if original {
+        format!("bestaudio{COPYABLE_AUDIO}/best{COPYABLE_AUDIO}")
+    } else {
+        "bestaudio/best".into()
+    };
+    let audio_format = if original { "best" } else { format.extension() };
+    (selector, audio_format)
+}
+
+fn publish_audio(
+    directory: &Path,
+    stem: &Path,
+    album: &Album,
+    track: &Track,
+    artists: &[Credit],
+    number: u32,
+) -> Result<(PathBuf, bool)> {
+    let mut audio = fs::read_dir(directory)?.filter_map(|entry| {
+        let path = entry.ok()?.path();
+        (path.file_stem()? == "track" && audio_path(&path)).then_some(path)
+    });
+    let downloaded = audio
+        .next()
+        .context("yt-dlp did not produce an audio file")?;
+    anyhow::ensure!(
+        audio.next().is_none(),
+        "yt-dlp produced multiple audio files"
+    );
+    let extension = downloaded
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .context("Missing audio extension")?;
+    let destination = append_extension(stem, extension);
+    let file_type = Probe::open(&downloaded)?
+        .file_type()
+        .context("Unsupported audio format")?;
+    let mut tags = Tag::new(file_type.primary_tag_type());
+    tags.set_artist(
+        artists
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    tags.insert_text(
+        ItemKey::AlbumArtist,
+        folder_artist(album, artists)
+            .context("YouTube Music album has no primary artist")?
+            .to_owned(),
+    );
+    tags.set_album(album.title.clone());
+    tags.set_title(track.title.clone());
+    tags.set_track(number);
+    tags.save_to_path(&downloaded, WriteOptions::default())
+        .context("Write audio tags")?;
+    match fs::hard_link(downloaded, &destination) {
+        Ok(()) => Ok((destination, true)),
+        Err(error)
+            if error.kind() == ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_file()) =>
+        {
+            Ok((destination, false))
         }
+        Err(error) => Err(error).context("Publish the tagged music file"),
     }
 }
 
@@ -534,6 +588,110 @@ mod tests {
             PathBuf::from("A/_B/01 - C_{artist}"),
         );
         assert!(render_layout("../{song}", "A", "B", "C", 1).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn original_only_requests_formats_supported_without_reencoding() {
+        let (selector, format) = downloader_formats(AudioFormat::Original);
+        assert_eq!(format, "best");
+        assert_eq!(
+            selector,
+            "bestaudio[acodec~='^(opus|vorbis|mp4a|aac|flac|mp3)']/best[acodec~='^(opus|vorbis|mp4a|aac|flac|mp3)']"
+        );
+        for conversion in AudioFormat::CONVERSIONS {
+            let (selector, format) = downloader_formats(conversion);
+            assert_eq!(selector, "bestaudio/best");
+            assert_eq!(format, conversion.extension());
+        }
+    }
+
+    #[test]
+    fn publishes_m4a_and_opus_with_tags_and_original_audio_packets() -> Result<()> {
+        fn packet_hashes(path: &Path) -> Result<Vec<u8>> {
+            let data = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "packet=data_hash",
+                    "-show_data_hash",
+                    "sha256",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(path)
+                .output()?;
+            anyhow::ensure!(
+                data.status.success() && !data.stdout.is_empty(),
+                "Cannot hash audio packets in the fixture"
+            );
+            Ok(data.stdout)
+        }
+        let dir = tempfile::tempdir()?;
+        let library = Library::new(
+            dir.path().join("music"),
+            DownloadSettings::new("original", "{song}".into())?,
+        )?;
+        for (ext, codec) in [("m4a", "aac"), ("opus", "libopus")] {
+            let staging = tempfile::tempdir_in(dir.path())?;
+            let audio = staging.path().join(format!("track.{ext}"));
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=0.3",
+                    "-c:a",
+                    codec,
+                ])
+                .arg(&audio)
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Cannot generate synthetic audio: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected_packets = packet_hashes(&audio)?;
+            let artists = vec![Credit {
+                name: "Fixture Artist".into(),
+                id: None,
+            }];
+            let track = Track {
+                video: "abcdefghijk".into(),
+                soundcloud: None,
+                title: format!("Song.v2.{ext}"),
+                artists: artists.clone(),
+                available: true,
+                duration: None,
+            };
+            let album = Album {
+                release: Default::default(),
+                title: "Album".into(),
+                artists: artists.clone(),
+                tracks: vec![track.clone()],
+                cover: None,
+                thumbnail: None,
+            };
+            let stem = library.destination_stem(&album, &track, &artists, 1)?;
+            let (destination, installed) =
+                publish_audio(staging.path(), &stem, &album, &track, &artists, 1)?;
+            assert!(installed);
+            assert_eq!(destination, append_extension(&stem, ext));
+            assert_eq!(audio_at_stem(&stem), Some(destination.clone()));
+            assert!(tags(&destination)?.contains(&key("Fixture Artist", "Album", &track.title)));
+            assert_eq!(packet_hashes(&destination)?, expected_packets);
+        }
         Ok(())
     }
 }

@@ -302,7 +302,15 @@ impl Providers {
     pub async fn yt_match(&self, s: &Song) -> Result<Option<Song>> {
         Ok(self.yt_matches(s).await?.into_iter().next())
     }
+    pub(crate) async fn yt_match_secondary(&self, song: &Song) -> Result<Option<Song>> {
+        Ok(self.yt_candidates(song, true).await?.into_iter().next())
+    }
+
     pub(super) async fn yt_matches(&self, song: &Song) -> Result<Vec<Song>> {
+        self.yt_candidates(song, false).await
+    }
+
+    async fn yt_candidates(&self, song: &Song, secondary: bool) -> Result<Vec<Song>> {
         let query = format!("{} {}", song.artist, song.title);
         let simplified = format!(
             "{} {}",
@@ -352,7 +360,7 @@ impl Providers {
         {
             let mut canonical = song.clone();
             canonical.artist = field(&artist, "name");
-            let matches = super::matching::youtube_matches(&canonical, candidates);
+            let matches = super::matching::youtube_matches(&canonical, candidates.clone());
             if !matches.is_empty() {
                 return Ok(matches);
             }
@@ -365,6 +373,11 @@ impl Providers {
             return Ok(matches);
         }
         ensure!(searched, "YouTube Music search failed");
+        if secondary && song.duration == 0 {
+            return Ok(super::matching::unique_recording(song, candidates)
+                .into_iter()
+                .collect());
+        }
         Ok(Vec::new())
     }
 

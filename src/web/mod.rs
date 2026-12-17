@@ -4,6 +4,7 @@ mod direct;
 mod discover;
 mod doctor;
 mod library;
+mod match_picker;
 mod navidrome;
 mod player;
 mod progress;
@@ -74,6 +75,9 @@ struct WatchForm {
     new_only: Option<String>,
     interval: Option<String>,
     custom_interval: Option<String>,
+    query: Option<String>,
+    match_url: Option<String>,
+    fallback: Option<String>,
     interval_unit: Option<String>,
     return_to: Option<String>,
 }
@@ -433,9 +437,20 @@ fn WatchFields(
     label: String,
     hint_id: String,
     #[prop(optional)] autofocus: bool,
+    #[prop(optional)] secondary: bool,
 ) -> impl IntoView {
+    let label_text = if secondary {
+        "Music link"
+    } else {
+        "YouTube Music link"
+    };
+    let hint = if secondary {
+        "Paste a YouTube Music, Spotify, or SoundCloud artist or album link."
+    } else {
+        "Paste an artist handle, channel, or official album link."
+    };
     view! {
-        <Field label="YouTube Music link" hint="Paste an artist handle, channel, or official album link." hint_id=hint_id.clone()>
+        <Field label=label_text hint=hint hint_id=hint_id.clone()>
             <input class="ak-input" name="url" type="text" inputmode="url" spellcheck="false"
                 autocomplete="off" autocapitalize="none" aria-describedby=hint_id
                 placeholder="https://music.youtube.com/@artist" autofocus=autofocus required maxlength="2048" value=url />
@@ -490,11 +505,15 @@ fn watch_name(watch: &Watch) -> String {
     watch.display_name()
 }
 
-fn watch_kind(source: Option<&Source>) -> &'static str {
-    match source {
+fn watch_kind(url: &str) -> &'static str {
+    match Source::parse(url).ok().as_ref() {
         Some(Source::Artist(_) | Source::Handle(_)) => "Artist",
         Some(Source::Album(_) | Source::Playlist(_)) => "Album",
-        None => "Watch",
+        None => match crate::catalog::secondary::Link::parse(url) {
+            Some(link) if link.artist() => "Artist",
+            Some(_) => "Album",
+            None => "Watch",
+        },
     }
 }
 
@@ -515,7 +534,7 @@ fn EditFields(watch: Watch, in_dialog: bool, #[prop(optional)] detail: bool) -> 
     view! {
         <form id=form_id.clone() class="ak-stack" method="post" action=format!("/edit/{id}") aria-label="Edit watch">
             <input type="hidden" name="return_to" value=if detail { "detail" } else { "list" } />
-            <WatchFields url=watch.url label=watch.label hint_id=format!("watch-link-{id}") autofocus=in_dialog />
+            <WatchFields url=watch.url label=watch.label hint_id=format!("watch-link-{id}") autofocus=in_dialog secondary=true />
             <WatchInterval minutes=watch.interval_minutes />
             <Checkbox name="enabled" label="Enabled" checked=watch.enabled />
         </form>
@@ -595,8 +614,7 @@ fn WatchCard(watch: Watch) -> impl IntoView {
     } else {
         String::new()
     };
-    let source = Source::parse(&watch.url).ok();
-    let kind = watch_kind(source.as_ref());
+    let kind = watch_kind(&watch.url);
     view! {
         <article class="watch-row" data-watch-id=id.to_string()>
             <div class="watch-description">
@@ -672,7 +690,16 @@ async fn dashboard(
     Query(paging): Query<Paging>,
     headers: HeaderMap,
 ) -> Response {
-    let theme = theme(&headers);
+    watchlist(&app, theme(&headers), paging, None, None).await
+}
+
+async fn watchlist(
+    app: &App,
+    theme: ThemeId,
+    paging: Paging,
+    draft: Option<WatchForm>,
+    result: Option<Result<crate::catalog::secondary::Matches, String>>,
+) -> Response {
     let (watches, sidebar) = tokio::join!(
         app.store.page(paging.after.max(0)),
         sidebar_watches(&app.store)
@@ -703,19 +730,44 @@ async fn dashboard(
             <main class="app-main">
                 <header class="page-heading"><h1>"Watchlist"</h1></header>
                 <sidebar::TaskActivity scope="watcher" />
-                <Section title="Add a watch" class="add-section">
-                    <form method="post" action="/add" class="add-form" aria-label="Add a watch">
-                        <WatchFields url=String::new() label=String::new() hint_id="add-link-hint".to_owned() />
-                        <WatchInterval minutes=DEFAULT_INTERVAL_MINUTES />
-                        <div class="add-options">
-                            <div class="new-only-option">
-                                <Checkbox name="new_only" label="Only download new songs" attr:aria-describedby="new-only-hint" />
-                                <p id="new-only-hint">"Start watching after recording the current songs."</p>
-                            </div>
-                            <Button kind=ButtonType::Submit icon=icon(ADD)>"Add watch"</Button>
-                        </div>
-                    </form>
-                </Section>
+                {match (draft, result) {
+                    (Some(watch), Some(Ok(matches))) => match_picker::picker(
+                        matches, "/add", "Add watch",
+                        move || view! {
+                            <input type="hidden" name="url" value=watch.url.clone() />
+                            <input type="hidden" name="label" value=watch.label.clone() />
+                            <input type="hidden" name="interval" value=watch.interval.clone().unwrap_or_else(|| DEFAULT_INTERVAL_MINUTES.to_string()) />
+                            {watch.custom_interval.as_ref().map(|value| view! { <input type="hidden" name="custom_interval" value=value.clone() /> })}
+                            {watch.interval_unit.as_ref().map(|value| view! { <input type="hidden" name="interval_unit" value=value.clone() /> })}
+                            {watch.new_only.is_some().then(|| view! { <input type="hidden" name="new_only" value="on" /> })}
+                        },
+                    ).into_any(),
+                    (draft, result) => {
+                        let (url, label, minutes, new_only) = draft.map_or_else(
+                            || (String::new(), String::new(), DEFAULT_INTERVAL_MINUTES, false),
+                            |watch| {
+                                let minutes = watch.interval_minutes().ok().flatten().unwrap_or(DEFAULT_INTERVAL_MINUTES);
+                                (watch.url, watch.label, minutes, watch.new_only.is_some())
+                            },
+                        );
+                        view! {
+                            <Section title="Add a watch" class="add-section">
+                                {result.and_then(Result::err).map(|error| view! { <Notice tone=Tone::Danger>{error}</Notice> })}
+                                <form method="post" action="/add" class="add-form" aria-label="Add a watch">
+                                    <WatchFields url=url label=label hint_id="add-link-hint".to_owned() secondary=true />
+                                    <WatchInterval minutes=minutes />
+                                    <div class="add-options">
+                                        <div class="new-only-option">
+                                            <Checkbox name="new_only" label="Only download new songs" checked=new_only attr:aria-describedby="new-only-hint" />
+                                            <p id="new-only-hint">"Start watching after recording the current songs."</p>
+                                        </div>
+                                        <Button kind=ButtonType::Submit icon=icon(ADD)>"Add watch"</Button>
+                                    </div>
+                                </form>
+                            </Section>
+                        }.into_any()
+                    }
+                }}
                 <Section title="Your watches" flush=true class="watchlist">
                     <div class="watch-rows" data-watch-list=paging.after.max(0).to_string()>{entries}</div>
                     {(paging.after > 0 || next.is_some()).then(|| view! {
@@ -838,6 +890,7 @@ fn download_page(
                     {feedback.map(|(tone, text)| view! { <Notice tone=tone announce=true>{text}</Notice> })}
                     <SegmentedPicker name="format" label="Audio format" items=formats selected=selected
                         required=true show_label=true />
+                    <p class="doctor-muted">"Original keeps the highest-quality audio stream available without re-encoding it."</p>
                     <Field label="Folder layout" hint="Relative to the music folder. Use {artist}, {album}, {track}, and {song}. The file extension is added automatically." hint_id="folder-layout-hint">
                         <input name="layout" class="ak-input" type="text" value=form.layout required maxlength="512"
                             list="folder-layout-examples" aria-describedby="folder-layout-hint" spellcheck="false" />
@@ -991,8 +1044,53 @@ async fn save_theme(headers: HeaderMap, Form(form): Form<ThemeForm>) -> Response
 async fn add_watch(
     State(app): State<App>,
     headers: HeaderMap,
-    Form(watch): Form<WatchForm>,
+    Form(mut watch): Form<WatchForm>,
 ) -> Response {
+    if !same_site(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(link) = crate::catalog::secondary::Link::parse(&watch.url) {
+        if watch.fallback.is_some() {
+            let result = async {
+                crate::catalog::Catalog::new()?
+                    .secondary_watch_url(link)
+                    .await
+            }
+            .await;
+            match result {
+                Ok(url) => watch.url = url,
+                Err(error) => {
+                    return message(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        theme(&headers),
+                        error.to_string(),
+                    );
+                }
+            }
+            return save_watch(app, headers, None, watch, true).await;
+        }
+        match watch.match_url.take() {
+            Some(url) if link.accepts_match(&url, true) => watch.url = url,
+            Some(_) => {
+                return message(
+                    StatusCode::BAD_REQUEST,
+                    theme(&headers),
+                    "Select a YouTube Music artist or album.",
+                );
+            }
+            None => {
+                let result = match_picker::lookup(link, watch.query.as_deref(), true).await;
+                return watchlist(
+                    &app,
+                    theme(&headers),
+                    Paging { after: 0 },
+                    Some(watch),
+                    Some(result),
+                )
+                .await;
+            }
+        }
+    }
     save_watch(app, headers, None, watch, true).await
 }
 
@@ -1017,9 +1115,14 @@ async fn save_watch(
         return StatusCode::FORBIDDEN.into_response();
     }
     let theme = theme(&headers);
-    let source = match Source::parse(&watch.url) {
-        Ok(source) => source,
-        Err(error) => return message(StatusCode::BAD_REQUEST, theme, error),
+    let url = match Source::parse(&watch.url) {
+        Ok(source) => source.url(),
+        Err(error) => match crate::catalog::secondary::Link::parse(&watch.url)
+            .and_then(|link| link.watch_url())
+        {
+            Some(url) => url,
+            None => return message(StatusCode::BAD_REQUEST, theme, error),
+        },
     };
     let label = watch.label.trim();
     if label.chars().count() > 120 {
@@ -1038,7 +1141,7 @@ async fn save_watch(
         .save(
             id,
             label.to_owned(),
-            source.url(),
+            url,
             enabled,
             watch.new_only.is_some(),
             interval,
@@ -1099,7 +1202,8 @@ fn internal_error(error: anyhow::Error, theme: ThemeId) -> Response {
     )
 }
 
-fn message(status: StatusCode, theme: ThemeId, reason: &'static str) -> Response {
+fn message(status: StatusCode, theme: ThemeId, reason: impl Into<String>) -> Response {
+    let reason = reason.into();
     Owner::new().with(|| {
         (
             status,

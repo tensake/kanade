@@ -737,6 +737,7 @@ mod tests {
             thumbnail: None,
         };
         let track = Track {
+            soundcloud: None,
             video: String::new(),
             title: "フレフラ - Frail Flight (feat. Kasane Teto)".into(),
             artists: vec![credit("Chenomio")],
