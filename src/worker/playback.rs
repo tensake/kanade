@@ -156,6 +156,20 @@ pub struct Artwork {
 
 impl Artwork {
     fn from_bytes(data: &[u8]) -> Option<Self> {
+        Some(Self {
+            mime: Self::image_mime(data)?,
+            data: data.to_vec(),
+        })
+    }
+
+    fn from_owned_bytes(data: Vec<u8>) -> Option<Self> {
+        Some(Self {
+            mime: Self::image_mime(&data)?,
+            data,
+        })
+    }
+
+    fn image_mime(data: &[u8]) -> Option<&'static str> {
         if data.len() as u64 > MAX_ARTWORK_BYTES {
             return None;
         }
@@ -170,10 +184,7 @@ impl Artwork {
         } else {
             return None;
         };
-        Some(Self {
-            data: data.to_vec(),
-            mime,
-        })
+        Some(mime)
     }
 }
 
@@ -269,7 +280,7 @@ fn read_artwork(root: &Path, path: &Path) -> Option<Artwork> {
                 .take(MAX_ARTWORK_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .is_ok()
-                && let Some(artwork) = Artwork::from_bytes(&bytes)
+                && let Some(artwork) = Artwork::from_owned_bytes(bytes)
             {
                 return Some(artwork);
             }
@@ -349,6 +360,37 @@ async fn convert(source: File) -> Result<NamedTempFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuses_the_owned_sidecar_buffer_with_the_same_mime() {
+        let signatures: &[(&[u8], &str)] = &[
+            (b"\xff\xd8\xff", "image/jpeg"),
+            (b"\x89PNG\r\n\x1a\n", "image/png"),
+            (b"GIF87a", "image/gif"),
+            (b"GIF89a", "image/gif"),
+            (b"RIFF\0\0\0\0WEBP", "image/webp"),
+        ];
+        for &(signature, mime) in signatures {
+            let bytes = signature.to_vec();
+            let address = bytes.as_ptr();
+            let borrowed = Artwork::from_bytes(&bytes).unwrap();
+            let owned = Artwork::from_owned_bytes(bytes).unwrap();
+            assert_eq!(owned.data.as_ptr(), address);
+            assert_eq!(owned.data, borrowed.data);
+            assert_eq!((owned.mime, borrowed.mime), (mime, mime));
+        }
+    }
+
+    #[test]
+    fn retains_the_sidecar_size_and_format_checks() {
+        assert!(Artwork::from_owned_bytes(b"not an image".to_vec()).is_none());
+        let mut bytes = vec![0; MAX_ARTWORK_BYTES as usize];
+        bytes[..3].copy_from_slice(b"\xff\xd8\xff");
+        let mut artwork = Artwork::from_owned_bytes(bytes).unwrap();
+        artwork.data.push(0);
+        assert!(Artwork::from_bytes(&artwork.data).is_none());
+        assert!(Artwork::from_owned_bytes(artwork.data).is_none());
+    }
 
     #[tokio::test]
     async fn opens_only_audio_files_in_the_active_library() -> Result<()> {
