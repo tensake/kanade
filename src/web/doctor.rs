@@ -12,7 +12,7 @@ use axum::{
 use leptos::{children::ViewFn, prelude::*};
 use serde::Deserialize;
 
-use crate::{catalog::source::Source, settings::AudioFormat, worker::doctor::Options};
+use crate::{settings::AudioFormat, worker::doctor::Options};
 
 use super::{
     App, NavPage, REMOVE, SAVE, icon, internal_error, message, page, same_site, theme, watch_kind,
@@ -128,7 +128,7 @@ pub(super) async fn page_view(
     let content = Owner::new().with(|| {
         let watch_options = watches.iter().map(|watch| {
             let name = watch_name(watch);
-            let kind = watch_kind(Source::parse(&watch.url).ok().as_ref());
+            let kind = watch_kind(&watch.url);
             let id = watch.id;
             view! { <option value=id.to_string() selected=selected == Some(id)>{format!("{name} ({kind})")}</option> }
         }).collect_view();
@@ -178,7 +178,7 @@ fn panel(
                         <div class="doctor-formats">
                             <Field label="Output format">
                                 <select name="format" class="ak-input">
-                                    {AudioFormat::ALL.into_iter().map(|format| view! {
+                                    {AudioFormat::CONVERSIONS.into_iter().map(|format| view! {
                                         <option value=format.extension()>{format.label()}</option>
                                     }).collect_view()}
                                     <option value="keep" selected=true>"Keep original format"</option>

@@ -17,6 +17,7 @@ use ytmusicapi::{
 
 mod lyrics;
 mod metrics;
+pub(crate) mod secondary;
 mod sidecars;
 pub(crate) mod source;
 
@@ -40,6 +41,8 @@ pub struct Credit {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Track {
     pub video: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soundcloud: Option<String>,
     pub title: String,
     pub artists: Vec<Credit>,
     pub available: bool,
@@ -76,7 +79,7 @@ pub struct Selection {
 #[derive(Default)]
 pub struct Release {
     pub full: bool,
-    short_release: bool,
+    pub(crate) short_release: bool,
     pub songs: BTreeMap<String, String>,
 }
 
@@ -253,6 +256,7 @@ fn parse_album(response: Value) -> Result<(Album, Option<String>)> {
     let tracks = parse_playlist_items(tracks, true, false)
         .into_iter()
         .map(|row| Track {
+            soundcloud: None,
             video: text(&row["videoId"]).into(),
             title: text(&row["title"]).into(),
             artists: credits(&row["artists"]),
@@ -618,6 +622,7 @@ impl Catalog {
             thumbnail: sidecars::album_thumbnail_url(&row["thumbnail"]),
         };
         let track = Track {
+            soundcloud: None,
             video: video.into(),
             title: title.into(),
             artists,
@@ -701,6 +706,7 @@ mod tests {
             songs: BTreeMap::from([("L_73pcQWevM".into(), "Frail Flight".into())]),
         };
         let track = |video: &str, title: &str| Track {
+            soundcloud: None,
             video: video.into(),
             title: title.into(),
             artists: vec![],

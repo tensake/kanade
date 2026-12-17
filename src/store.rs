@@ -23,7 +23,7 @@ use serde::Deserialize;
 
 use crate::{
     catalog::source::Source,
-    settings::{DEFAULT_LAYOUT, DownloadSettings, SidecarSettings},
+    settings::{AudioFormat, DEFAULT_LAYOUT, DownloadSettings, SidecarSettings},
 };
 use tokio_rusqlite::{
     Connection,
@@ -233,7 +233,7 @@ impl Store {
                          layout TEXT NOT NULL
                      );",
                 )?;
-                let settings = DownloadSettings::new("mp3", initial_layout)?;
+                let settings = DownloadSettings::new(AudioFormat::default().extension(), initial_layout)?;
                 tx.execute(
                     "INSERT INTO download_settings VALUES (1, ?, ?)",
                     params![settings.format.extension(), settings.layout],
@@ -738,6 +738,20 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn original_is_the_new_default_and_explicit_formats_survive_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path()).await?;
+        let settings = db.download_settings().await?;
+        assert!(settings.format == AudioFormat::Original);
+        db.save_download_settings(DownloadSettings::new("mp3", settings.layout)?)
+            .await?;
+        drop(db);
+        let db = Store::open(dir.path()).await?;
+        assert!(db.download_settings().await?.format == AudioFormat::Mp3);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn preview_is_manual_cached_and_can_become_a_watch() -> Result<()> {

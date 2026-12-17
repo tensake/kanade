@@ -30,6 +30,12 @@ impl TrackStatus {
             (2 | AUTOMATIC_DOWNLOADING, _, _, _) => ("Downloading", Tone::Info, "info"),
             (1 | AUTOMATIC_QUEUED, _, _, _) => ("Queued", Tone::Info, "info"),
             (_, true, _, _) => ("Installed", Tone::Success, "success"),
+            (_, _, _, _) if track.error.as_deref() == Some("No match found") => {
+                ("No match found", Tone::Neutral, "neutral")
+            }
+            (_, _, false, _) if track.video.as_deref() == Some("") => {
+                ("No match found", Tone::Neutral, "neutral")
+            }
             (_, _, false, _) => ("Unavailable", Tone::Neutral, "neutral"),
             (_, _, _, true) => ("Missing", Tone::Warning, "warning"),
             _ => ("Not installed", Tone::Neutral, "neutral"),
@@ -94,7 +100,9 @@ pub(super) async fn detail(
         Err(error) => return internal_error(error, theme),
     };
     let source = Source::parse(&watch.url).ok();
-    let artist = matches!(source, Some(Source::Artist(_) | Source::Handle(_)));
+    let secondary = crate::catalog::secondary::Link::parse(&watch.url);
+    let artist = matches!(source, Some(Source::Artist(_) | Source::Handle(_)))
+        || secondary.as_ref().is_some_and(|link| link.artist());
     let (tracks, watches, metrics, catalog) = tokio::join!(
         track_statuses(&app.store, id, app.music_root.clone()),
         sidebar_watches(&app.store),
@@ -115,12 +123,13 @@ pub(super) async fn detail(
     Owner::new().with(|| {
         let name = watch_name(&watch);
         let edit_name = name.clone();
-        let title = match source.as_ref() {
-            Some(source) => view! { <Link href=source.url() class="watch-hero-title">{name}</Link> }.into_any(),
+        let source_link = source.as_ref().map(Source::url).or_else(|| secondary.as_ref().map(|link| link.url()));
+        let title = match source_link {
+            Some(url) => view! { <Link href=url class="watch-hero-title">{name}</Link> }.into_any(),
             None => name.into_any(),
         };
-        let metrics_url = (artist && !tracks.is_empty() && metrics.is_none()).then(|| format!("/watches/{id}/artist-metrics"));
-        let kind = source.as_ref().map_or("Album", |source| watch_kind(Some(source)));
+        let metrics_url = (artist && source.is_some() && !tracks.is_empty() && metrics.is_none()).then(|| format!("/watches/{id}/artist-metrics"));
+        let kind = if artist { "Artist" } else { "Album" };
         let artwork = watch.artwork.clone().or_else(|| tracks.iter().find_map(|(track, _, _)| track.cover.clone()))
             .or_else(|| (!artist).then(|| tracks.iter().find_map(|(track, _, _)| track.video.as_deref().and_then(player::video_thumbnail))).flatten());
         let empty = tracks.is_empty();

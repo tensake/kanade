@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -11,8 +12,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     catalog::{
         Catalog, credited,
+        secondary::Link as SecondaryLink,
         source::{download_source, song_link, video},
     },
+    recommendations::providers::Providers,
     settings::DownloadSettings,
     store::{DownloadTrack, Store},
 };
@@ -59,6 +62,7 @@ impl Default for DirectDownloads {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Preview {
     pub title: String,
     pub settings: DownloadSettings,
@@ -72,7 +76,51 @@ pub(crate) struct PlannedTrack {
     pub item: DownloadTrack,
     pub existing: bool,
     pub existing_path: Option<std::path::PathBuf>,
-    pub layout: Option<String>,
+    pub trial: Option<Trial>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Trial {
+    pub owner: String,
+    pub kind: crate::recommendations::model::Kind,
+    pub layout: String,
+    pub destination: PathBuf,
+}
+
+impl Trial {
+    pub(crate) async fn record(
+        &self,
+        store: &Store,
+        library: &Library,
+        item: &DownloadTrack,
+        audio: &std::path::Path,
+    ) -> Result<()> {
+        let stem =
+            library.destination_stem(&item.album, &item.track, &item.artists, item.number)?;
+        if audio.with_extension("") != stem {
+            return Ok(());
+        }
+        let extension = audio
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .context("Unsupported recording extension")?;
+        let destination = super::library::append_extension(&self.destination, extension);
+        let relative = |path: &std::path::Path| -> Result<String> {
+            Ok(path
+                .strip_prefix(&library.root)?
+                .to_str()
+                .context("Unsupported recording path")?
+                .into())
+        };
+        store
+            .rec_trial(
+                self.owner.clone(),
+                self.kind,
+                relative(audio)?,
+                relative(&destination)?,
+            )
+            .await
+    }
 }
 
 struct Run {
@@ -91,16 +139,21 @@ pub(crate) struct DownloadActivity {
 }
 
 impl DirectDownloads {
-    pub async fn preview(&self, input: &str, library: &Library) -> Result<(u64, Arc<Preview>)> {
+    pub async fn preview(
+        &self,
+        input: &str,
+        library: &Library,
+        secondary: Option<(SecondaryLink, &Providers)>,
+    ) -> Result<(u64, Arc<Preview>)> {
         let _permit = self
             .0
             .lookups
             .try_acquire()
             .context("Two lookups are already in progress. Try again shortly.")?;
         let preview = Arc::new(
-            tokio::time::timeout(Duration::from_secs(180), plan(input, library))
+            tokio::time::timeout(Duration::from_secs(300), plan(input, library, secondary))
                 .await
-                .context("YouTube Music took too long to respond. Try again.")??,
+                .context("The catalog took too long to respond. Try again.")??,
         );
         let mut jobs = self.0.jobs.lock().expect("direct downloads");
         jobs.previews
@@ -131,6 +184,21 @@ impl DirectDownloads {
             created.elapsed() < PREVIEW_TTL,
             "The preview expired. Look up the link again."
         );
+        let preview = if preview
+            .tracks
+            .iter()
+            .any(|track| !track.item.track.available)
+        {
+            let mut preview = (*preview).clone();
+            preview.tracks.retain(|track| track.item.track.available);
+            Arc::new(preview)
+        } else {
+            preview
+        };
+        ensure!(
+            !preview.tracks.is_empty(),
+            "No tracks could be matched for download."
+        );
         self.queue(&mut jobs, id, preview, None);
         Ok(())
     }
@@ -142,6 +210,7 @@ impl DirectDownloads {
             plan(
                 &format!("https://music.youtube.com/watch?v={video}"),
                 library,
+                None,
             ),
         )
         .await
@@ -341,36 +410,45 @@ impl DirectDownloads {
                 run.state.fraction = None;
             }
             let mut track_library = library.clone();
-            if let Some(layout) = &entry.layout {
+            if let Some(trial) = &entry.trial {
                 let mut settings = preview.settings.clone();
-                settings.layout.clone_from(layout);
+                settings.layout.clone_from(&trial.layout);
                 track_library.configure(settings);
             }
-            let status = match download_track(
-                store,
-                catalog,
-                &track_library,
-                &mut index,
-                &entry.key,
-                &entry.item,
-                DownloadControl {
-                    cancel,
-                    progress: &|fraction| {
-                        if let Some(run) = self
-                            .0
-                            .jobs
-                            .lock()
-                            .expect("direct downloads")
-                            .runs
-                            .get_mut(&id)
-                        {
-                            run.state.fraction = Some(fraction);
-                        }
+            let result = async {
+                let (audio, installed) = download_track(
+                    store,
+                    catalog,
+                    &track_library,
+                    &mut index,
+                    &entry.key,
+                    &entry.item,
+                    DownloadControl {
+                        cancel,
+                        progress: &|fraction| {
+                            if let Some(run) = self
+                                .0
+                                .jobs
+                                .lock()
+                                .expect("direct downloads")
+                                .runs
+                                .get_mut(&id)
+                            {
+                                run.state.fraction = Some(fraction);
+                            }
+                        },
                     },
-                },
-            )
-            .await
-            {
+                )
+                .await?;
+                if let Some(trial) = &entry.trial {
+                    trial
+                        .record(store, &track_library, &entry.item, &audio)
+                        .await?;
+                }
+                anyhow::Ok(installed)
+            }
+            .await;
+            let status = match result {
                 Ok(was_installed) => {
                     installed += usize::from(was_installed);
                     existing += usize::from(!was_installed);
@@ -424,12 +502,36 @@ impl Jobs {
     }
 }
 
-async fn plan(input: &str, library: &Library) -> Result<Preview> {
+async fn plan(
+    input: &str,
+    library: &Library,
+    secondary: Option<(SecondaryLink, &Providers)>,
+) -> Result<Preview> {
     let catalog = Catalog::new()?;
     let mut found = Vec::new();
     let mut warnings = Vec::new();
     let mut unavailable = 0;
-    let title = if let Some(video) = song_link(input) {
+    let from_secondary = secondary.is_some();
+    let title = if let Some((link, providers)) = secondary {
+        let item = catalog.secondary_catalog(link, providers, false).await?;
+        for mut album in item.albums {
+            for (position, track) in std::mem::take(&mut album.tracks).into_iter().enumerate() {
+                let artists = if track.artists.is_empty() {
+                    album.artists.clone()
+                } else {
+                    track.artists.clone()
+                };
+                found.push(DownloadTrack {
+                    album: album.clone(),
+                    track,
+                    artists,
+                    number: position as u32 + 1,
+                    top_rank: None,
+                });
+            }
+        }
+        item.name
+    } else if let Some(video) = song_link(input) {
         let (album, track, number) = catalog.song(&video).await?;
         let title = track.title.clone();
         let artists = if track.artists.is_empty() {
@@ -540,7 +642,7 @@ async fn plan(input: &str, library: &Library) -> Result<Preview> {
     let mut keys = HashSet::new();
     let mut tracks = Vec::new();
     for mut item in found {
-        if !item.track.available {
+        if !from_secondary && !item.track.available {
             unavailable += 1;
             continue;
         }
@@ -556,7 +658,8 @@ async fn plan(input: &str, library: &Library) -> Result<Preview> {
         if !keys.insert(key.clone()) {
             continue;
         }
-        let dest = library.destination(&item.album, &item.track, &item.artists, item.number)?;
+        let dest =
+            library.destination_stem(&item.album, &item.track, &item.artists, item.number)?;
         let existing_path = index
             .existing_file(&dest, &item.album, &item.track, &item.artists)
             .map(std::path::Path::to_owned);
@@ -565,7 +668,7 @@ async fn plan(input: &str, library: &Library) -> Result<Preview> {
             item,
             existing: existing_path.is_some(),
             existing_path,
-            layout: None,
+            trial: None,
         });
     }
     if unavailable > 0 {
@@ -573,7 +676,7 @@ async fn plan(input: &str, library: &Library) -> Result<Preview> {
     }
     ensure!(
         !tracks.is_empty(),
-        "YouTube Music returned no available tracks for this link."
+        "The catalog returned no tracks for this link."
     );
     Ok(Preview {
         title,
@@ -600,7 +703,7 @@ mod tests {
             item,
             existing: false,
             existing_path: None,
-            layout: None,
+            trial: None,
         };
         let settings = DownloadSettings::new("mp3", "{song}".into())?;
         let id = direct.queue_playlist(
@@ -652,7 +755,7 @@ mod tests {
                 item,
                 existing: false,
                 existing_path: None,
-                layout: None,
+                trial: None,
             }],
             warnings: vec![],
         });
@@ -681,10 +784,25 @@ mod tests {
     fn confirmation_creates_one_job_and_cancellation_removes_it_from_the_queue() -> Result<()> {
         let direct = DirectDownloads::default();
         assert!(direct.confirm(1).is_err());
+        let matched = PlannedTrack {
+            key: "downloadable".into(),
+            item: serde_json::from_value(serde_json::json!({
+                "album":{"title":"Record","artists":[],"tracks":[]},
+                "track":{"title":"Song","video":"abcdefghijk","artists":[],"available":true,"duration":180},
+                "artists":[],"number":1
+            }))?,
+            existing: false,
+            existing_path: None,
+            trial: None,
+        };
+        let mut unmatched = matched.clone();
+        unmatched.key = "unmatched".into();
+        unmatched.item.track.available = false;
+        unmatched.item.track.video.clear();
         let preview = Arc::new(Preview {
             title: "Preview".into(),
             settings: DownloadSettings::new("opus", "{artist}/{album}/{song}".into())?,
-            tracks: vec![],
+            tracks: vec![matched, unmatched],
             warnings: vec![],
         });
         {
@@ -698,6 +816,7 @@ mod tests {
         direct.confirm(2)?;
         direct.confirm(2)?;
         assert_eq!(direct.activity().len(), 1);
+        assert_eq!(direct.activity()[0].task.total, 1);
         assert_eq!(direct.activity()[0].cancel_id, Some(2));
         assert!(direct.cancel(2));
         assert!(!direct.cancel(2));

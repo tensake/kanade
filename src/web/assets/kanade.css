@@ -1149,3 +1149,30 @@ html[data-initial-layout] .library-history-form [data-storage-apply]:not([data-s
 .playlist-setting { display: flex; align-items: end; flex-wrap: wrap; gap: .65rem; }
 .playlist-setting > :first-child { min-inline-size: min(100%, 12rem); }
 img[data-song-artwork][hidden] { display: none; }
+
+.match-picker { margin-block: 1rem; }
+.match-picker form + form { margin-block-start: 1rem; }
+.match-options { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
+.match-options legend { margin-block-end: .35rem; }
+.match-option-list { max-block-size: min(24rem, 40dvh); overflow: auto; }
+.match-option {
+    display: flex;
+    align-items: center;
+    gap: .65rem;
+    padding: .5rem;
+    border-block-end: 1px solid var(--ak-border);
+    cursor: pointer;
+    overflow-wrap: anywhere;
+}
+.match-option:hover { background: var(--ak-surface); }
+.match-option:has(:checked) { background: var(--ak-accent-soft); }
+.match-option input { accent-color: var(--ak-accent); }
+.match-option img { border-radius: var(--ak-radius); object-fit: cover; }
+.match-option small { display: block; color: var(--ak-muted); }
+.match-option small:empty { display: none; }
+
+.match-choice { display: flex; align-items: center; gap: .65rem; cursor: pointer; }
+.app .match-title { color: var(--ak-text); font-weight: 650; text-decoration: none; }
+.app a.match-title:hover, .app a.match-title:focus-visible { text-decoration: underline; }
+
+.match-picker .match-fallback { margin-block-start: .85rem; }

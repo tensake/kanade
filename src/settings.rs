@@ -7,6 +7,7 @@ pub const DEFAULT_LAYOUT: &str = "{artist}/{album}/{song}";
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum AudioFormat {
     #[default]
+    Original,
     Mp3,
     M4a,
     Flac,
@@ -14,10 +15,12 @@ pub enum AudioFormat {
 }
 
 impl AudioFormat {
-    pub const ALL: [Self; 4] = [Self::Mp3, Self::M4a, Self::Flac, Self::Opus];
+    pub const ALL: [Self; 5] = [Self::Original, Self::Mp3, Self::M4a, Self::Flac, Self::Opus];
+    pub const CONVERSIONS: [Self; 4] = [Self::Mp3, Self::M4a, Self::Flac, Self::Opus];
 
     pub const fn extension(self) -> &'static str {
         match self {
+            Self::Original => "original",
             Self::Mp3 => "mp3",
             Self::M4a => "m4a",
             Self::Flac => "flac",
@@ -26,7 +29,11 @@ impl AudioFormat {
     }
 
     pub fn label(self) -> String {
-        self.extension().to_ascii_uppercase()
+        if self == Self::Original {
+            "Original".into()
+        } else {
+            self.extension().to_ascii_uppercase()
+        }
     }
 }
 

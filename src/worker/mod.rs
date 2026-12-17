@@ -20,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     catalog::{
-        Album, Catalog, Track, credited,
+        Album, Catalog, Release, Selection, Track, credited,
+        secondary::{Link as SecondaryLink, match_seed},
         source::{Source, video},
     },
     store::{DownloadTrack, ScanResult, Store, Watch},
@@ -34,13 +35,16 @@ struct Baseline {
 
 impl Baseline {
     fn record(&mut self, album: &Album, video: &str, song: &str) {
-        self.videos.insert(video.to_owned());
+        if !video.is_empty() {
+            self.videos.insert(video.to_owned());
+        }
         self.songs
             .insert((normalize(&album.title), normalize(song)));
     }
 
     fn contains(&self, album: &Album, track: &Track) -> bool {
-        self.videos.contains(&track.video)
+        self.videos
+            .contains(track.soundcloud.as_deref().unwrap_or(&track.video))
             || self
                 .songs
                 .contains(&(normalize(&album.title), normalize(&track.title)))
@@ -107,8 +111,44 @@ async fn scan(
     mode: &mut ScanMode,
     activity: &WatchTask,
 ) -> Result<Report> {
-    let source = Source::parse(&watch.url).map_err(anyhow::Error::msg)?;
-    let selected = catalog.select(source).await?;
+    let mut secondary_albums = std::collections::BTreeMap::new();
+    let secondary = SecondaryLink::parse(&watch.url);
+    let from_secondary = secondary.is_some();
+    let selected = if let Some(link) = secondary {
+        activity.update("Fetching catalog", 0, 0, None);
+        let providers = crate::recommendations::providers::Providers::new(store.clone())?;
+        let fetched = tokio::time::timeout(
+            Duration::from_secs(360),
+            catalog.secondary_catalog(link, &providers, true),
+        )
+        .await
+        .context("The secondary catalog lookup timed out")??;
+        for (position, album) in fetched.albums.into_iter().enumerate() {
+            secondary_albums.insert(position.to_string(), album);
+        }
+        Selection {
+            owner: None,
+            name: Some(fetched.name),
+            artwork: fetched.artwork,
+            releases: secondary_albums
+                .keys()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        Release {
+                            full: true,
+                            ..Release::default()
+                        },
+                    )
+                })
+                .collect(),
+            playlist: None,
+            top_songs: Default::default(),
+        }
+    } else {
+        let source = Source::parse(&watch.url).map_err(anyhow::Error::msg)?;
+        catalog.select(source).await?
+    };
     *index = std::mem::take(index).refresh(library.root.clone()).await?;
     let mut seen = HashSet::new();
     let mut report = Report {
@@ -120,20 +160,24 @@ async fn scan(
     let releases = selected.releases.len();
     for (done, (release_id, selection)) in selected.releases.into_iter().enumerate() {
         activity.update("Scanning releases", done, releases, None);
-        let mut album = match catalog
-            .album(&release_id, selected.playlist.as_deref())
-            .await
-        {
-            Ok(album) => album,
-            Err(error) => {
-                report.metadata_failed = true;
-                report.fail(&release_id, error);
-                continue;
+        let mut album = if let Some(album) = secondary_albums.remove(&release_id) {
+            album
+        } else {
+            match catalog
+                .album(&release_id, selected.playlist.as_deref())
+                .await
+            {
+                Ok(album) => album,
+                Err(error) => {
+                    report.metadata_failed = true;
+                    report.fail(&release_id, error);
+                    continue;
+                }
             }
         };
         selection.fill_release_type(&mut album);
         let owner = selected.owner.as_deref();
-        if owner.is_none() {
+        if owner.is_none() && !from_secondary {
             report.name = Some(album.title.clone());
             report.artwork.clone_from(&album.cover);
         }
@@ -156,12 +200,16 @@ async fn scan(
                 };
                 unmatched.remove(song);
             }
-            if !video(&track.video) || track.title.trim().is_empty() {
+            if (!from_secondary && !video(&track.video)) || track.title.trim().is_empty() {
                 report.unverified += 1;
                 continue;
             }
             if let ScanMode::Capture(baseline) = mode {
-                baseline.record(&album, &track.video, &track.title);
+                baseline.record(
+                    &album,
+                    track.soundcloud.as_deref().unwrap_or(&track.video),
+                    &track.title,
+                );
             }
             let mut artists = track.artists.clone();
             if let Some(owner) = owner {
@@ -226,7 +274,7 @@ async fn scan(
             };
             let read_only = matches!(mode, ScanMode::Count | ScanMode::Capture(_))
                 || matches!(mode, ScanMode::NewOnly(baseline) if baseline.contains(&album, track));
-            let dest = library.destination(&album, track, &artists, number);
+            let dest = library.destination_stem(&album, track, &artists, number);
             let in_library = dest
                 .as_ref()
                 .is_ok_and(|dest| index.exists(dest, &album, track, &artists));
@@ -399,6 +447,7 @@ async fn download_watch_item(
         },
     )
     .await
+    .map(|(_, installed)| installed)
 }
 
 struct DownloadControl<'a> {
@@ -414,7 +463,7 @@ async fn download_track(
     key: &str,
     item: &DownloadTrack,
     control: DownloadControl<'_>,
-) -> Result<bool> {
+) -> Result<(std::path::PathBuf, bool)> {
     let DownloadTrack {
         album,
         track,
@@ -424,10 +473,16 @@ async fn download_track(
     } = item;
     let cancel = control.cancel;
     anyhow::ensure!(
-        track.available && video(&track.video),
+        track.available
+            && (video(&track.video)
+                || track
+                    .soundcloud
+                    .as_deref()
+                    .and_then(SecondaryLink::soundcloud_track)
+                    .is_some()),
         "Track is unavailable"
     );
-    let dest = library.destination(album, track, artists, *number)?;
+    let dest = library.destination_stem(album, track, artists, *number)?;
     let trial = dest
         .strip_prefix(&library.root)?
         .starts_with(crate::recommendations::trials::DIR);
@@ -444,14 +499,18 @@ async fn download_track(
         .installed_path(key.to_owned())
         .await?
         .filter(|path| file_exists(path));
-    let existing = recorded.as_deref().or_else(|| {
-        index
-            .existing_file(&dest, album, track, artists)
-            .filter(|path| file_exists(path))
-    });
+    let existing = recorded
+        .as_deref()
+        .or_else(|| {
+            index
+                .existing_file(&dest, album, track, artists)
+                .filter(|path| file_exists(path))
+        })
+        .map(std::path::Path::to_owned)
+        .or_else(|| library::audio_at_stem(&dest));
     if let Some(existing) = existing {
         if recorded.is_none() && !trial {
-            store.remember_install(key, Some(existing)).await?;
+            store.remember_install(key, Some(&existing)).await?;
         }
         drop(install_guard);
         if let Some(audio) = index
@@ -464,26 +523,63 @@ async fn download_track(
                 _ = library.save_sidecars(catalog, audio, album, track, artists, audio.parent() == dest.parent()) => {},
             }
         }
-        return Ok(false);
+        return Ok((existing, false));
     }
-    let installed = tokio::select! {
+    let install = async {
+        match library
+            .install(&dest, album, track, artists, *number, control.progress)
+            .await
+        {
+            Err(error) if track.soundcloud.is_some() => {
+                let providers = crate::recommendations::providers::Providers::new(store.clone())?;
+                let mut seed = match_seed(track, &album.title);
+                if seed.duration == 0
+                    && let Some(link) = track.soundcloud.as_deref().and_then(SecondaryLink::parse)
+                    && let Ok(catalog) = catalog.secondary_catalog(link, &providers, false).await
+                    && let Some(metadata) = catalog
+                        .albums
+                        .first()
+                        .and_then(|album| album.tracks.first())
+                {
+                    seed.duration = metadata.duration.unwrap_or_default();
+                    seed.title.clone_from(&metadata.title);
+                }
+                let matched = providers
+                    .yt_match_secondary(&seed)
+                    .await
+                    .context("SoundCloud failed and YouTube Music could not be searched")?;
+                let Some(matched) = matched else {
+                    eprintln!("SoundCloud download failed for {}: {error:#}", track.title);
+                    anyhow::bail!("No match found");
+                };
+                let mut fallback = track.clone();
+                fallback.soundcloud = None;
+                fallback.video = matched.video;
+                library
+                    .install(&dest, album, &fallback, artists, *number, control.progress)
+                    .await
+            }
+            result => result,
+        }
+    };
+    let (audio, installed) = tokio::select! {
         biased;
         _ = cancel.cancelled() => anyhow::bail!("Cancelled"),
-        installed = library.install(&dest, album, track, artists, *number, control.progress) => installed?,
+        installed = install => installed?,
     };
     if !trial {
-        store.remember_install(key, Some(&dest)).await?;
+        store.remember_install(key, Some(&audio)).await?;
     }
     drop(install_guard);
-    index.add(&dest, album, track, artists);
+    index.add(&audio, album, track, artists);
     if installed {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {},
-            _ = library.save_sidecars(catalog, &dest, album, track, artists, true) => {},
+            _ = library.save_sidecars(catalog, &audio, album, track, artists, true) => {},
         }
     }
-    Ok(installed)
+    Ok((audio, installed))
 }
 
 fn download_error(error: &anyhow::Error) -> String {

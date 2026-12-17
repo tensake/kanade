@@ -117,7 +117,7 @@ export function enableNavigation(mountPage) {
         try {
             const response = await fetch(url, {
                 method, body, headers: { Accept: "text/html" },
-                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(url.pathname === "/direct-download/preview" ? 200000 : 30000)]),
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(url.pathname === "/direct-download/preview" ? 310000 : 35000)]),
             });
             const target = new URL(response.url);
             if (target.origin === location.origin && target.pathname === "/login") {

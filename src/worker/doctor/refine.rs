@@ -230,6 +230,7 @@ pub(super) async fn refine(
             thumbnail: None,
         };
         let track = Track {
+            soundcloud: None,
             video: watched
                 .as_ref()
                 .map(|item| item.track.video.clone())
