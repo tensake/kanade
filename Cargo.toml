@@ -1,6 +1,6 @@
 [package]
 name = "kanade"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 description = "A self-hosted Navidrome companion for music discovery, release tracking and library care"
 repository = "https://github.com/tensake/kanade"
