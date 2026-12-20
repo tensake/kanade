@@ -186,7 +186,10 @@ impl Store {
             let mut playlist:Playlist=data.map(|r|serde_json::from_str(&r)).transpose()?.unwrap_or_default();
             let mut requests=db.prepare("SELECT position FROM rec_requests WHERE owner=? AND generation=?")?;
             for pos in requests.query_map(params![owner,generation],|r|r.get::<_,usize>(0))? {
-                if let Some(s)=playlist.tracks.get_mut(pos?) && !s.owned() && s.job.is_none(){s.acquisition="Requested".into();}
+                if let Some(s)=playlist.tracks.get_mut(pos?) && !s.owned() && s.job.is_none()
+                    && !matches!(s.acquisition.as_str(), crate::recommendations::SCAN_REQUESTED | crate::recommendations::AWAITING_SCAN) {
+                    s.acquisition="Requested".into();
+                }
             }
             Ok(Job{due,status,generation,updated,remote,synced,playlist})
         }).await?
@@ -247,7 +250,8 @@ impl Store {
             tx.execute("UPDATE rec_generations SET data=? WHERE owner=? AND id=?",params![data,owner,j.generation])?;
             for (pos,s) in j.playlist.tracks.iter().enumerate(){
                 if s.job.is_some() || s.owned() || crate::recommendations::terminal_match_status(&s.acquisition) || s.acquisition=="Artist blocked"
-                    || s.acquisition==crate::recommendations::SHARED_LIBRARY_REQUIRED {
+                    || matches!(s.acquisition.as_str(), crate::recommendations::SHARED_LIBRARY_REQUIRED
+                        | crate::recommendations::SCAN_REQUESTED | crate::recommendations::AWAITING_SCAN) {
                     tx.execute("DELETE FROM rec_requests WHERE owner=? AND generation=? AND position=?",params![owner,j.generation,pos])?;
                 }
             }

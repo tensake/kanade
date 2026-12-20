@@ -109,6 +109,12 @@ fn score(expected: &Song, candidate: &Song, artist_alias: bool) -> Option<(bool,
         return Some((true, true, true, u64::MAX));
     }
 
+    // Even a same-album match permits at most four seconds of drift.
+    let duration = (expected.duration > 0 && candidate.duration > 0)
+        .then(|| expected.duration.abs_diff(candidate.duration));
+    if duration.is_some_and(|offset| offset > 4) {
+        return None;
+    }
     let wanted = title_parts(&expected.title);
     let found = title_parts(&candidate.title);
     if wanted.is_disjoint(&found) || editions(&wanted) != editions(&found) {
@@ -119,10 +125,7 @@ fn score(expected: &Song, candidate: &Song, artist_alias: bool) -> Option<(bool,
     if !artist && !(artist_alias && album) {
         return None;
     }
-    let duration = (expected.duration > 0 && candidate.duration > 0)
-        .then(|| expected.duration.abs_diff(candidate.duration));
-    let tolerance = if album { 4 } else { 2 };
-    if duration.map_or(!artist || !album, |offset| offset > tolerance) {
+    if duration.map_or(!artist || !album, |offset| !album && offset > 2) {
         return None;
     }
     Some((
@@ -188,6 +191,27 @@ pub(super) fn unique_recording(expected: &Song, candidates: Vec<Song>) -> Option
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
+}
+
+pub(super) fn file_match(file: &Song, candidates: &[Song]) -> Option<usize> {
+    if file.title.is_empty()
+        || file.album.is_empty()
+        || file.artist.is_empty()
+        || file.duration == 0
+    {
+        return None;
+    }
+    let artists = |s: &str| s.split(['•', ',', ';']).map(norm).collect::<Vec<_>>();
+    let credits = artists(&file.artist);
+    let mut matches = candidates.iter().enumerate().filter(|(_, song)| {
+        !song.remote.is_empty()
+            && song.title == file.title
+            && song.album == file.album
+            && song.duration.abs_diff(file.duration) <= 1
+            && artists(&song.artist) == credits
+    });
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
 }
 
 pub(super) fn library_match(expected: &Song, candidates: &[Song]) -> Option<usize> {

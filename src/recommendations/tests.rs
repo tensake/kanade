@@ -81,6 +81,45 @@ fn identity_respects_versions_and_merges_provenance() {
     b.title = "Translated title".into();
     assert!(a.matches(&b));
 }
+
+#[test]
+fn virtual_paths_require_a_unique_match_for_the_installed_recording() {
+    let mut file = song(1);
+    file.artist = "Band, Guest".into();
+    let mut remote = file.clone();
+    remote.artist = "Band • Guest".into();
+    remote.duration -= 1;
+    let mut other = remote.clone();
+    other.album = "Another album".into();
+    assert_eq!(
+        matching::file_match(&file, &[other, remote.clone()]),
+        Some(1)
+    );
+    assert_eq!(
+        matching::file_match(&file, &[remote.clone(), remote.clone()]),
+        None
+    );
+    remote.duration -= 1;
+    assert_eq!(matching::file_match(&file, &[remote]), None);
+}
+
+#[test]
+fn missing_scan_results_back_off_and_stop_across_restarts() -> Result<()> {
+    let mut s: Song = serde_json::from_str(r#"{"acquisition":"Awaiting library scan"}"#)?;
+    let mut at = now();
+    for delay in [120, 600] {
+        assert!(needs_check(&s, at));
+        scan_missed(&mut s, at);
+        s = serde_json::from_str(&serde_json::to_string(&s)?)?;
+        at += delay;
+        assert!(!needs_check(&s, at - 1));
+    }
+    assert!(needs_check(&s, at));
+    scan_missed(&mut s, at);
+    assert_eq!(s.acquisition, SCAN_MISSED);
+    assert!(!needs_check(&s, at + DAY));
+    Ok(())
+}
 #[test]
 fn discovery_excludes_known_listens_and_enforces_diversity() {
     let mut p = Pool::default();
@@ -233,7 +272,7 @@ async fn worker_requires_navidrome_and_resumes_when_available() -> Result<()> {
     use serde_json::json;
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     let dir = tempfile::tempdir()?;
@@ -281,8 +320,11 @@ async fn worker_requires_navidrome_and_resumes_when_available() -> Result<()> {
     let set_scan = scanned.clone();
     let synced = Arc::new(Mutex::new(vec![]));
     let writes = synced.clone();
+    let searches = Arc::new(AtomicUsize::new(0));
+    let count = searches.clone();
     let routes=Router::new()
         .route("/rest/search3.view",get(move|Query(q):Query<HashMap<String,String>>|{
+            count.fetch_add(1, Ordering::SeqCst);
             let online = check_online.load(Ordering::SeqCst);
             let mut songs=vec![];
             if q["songOffset"]=="0"{
@@ -371,7 +413,7 @@ async fn worker_requires_navidrome_and_resumes_when_available() -> Result<()> {
     tick(&app).await?;
     assert!(scanned.load(Ordering::SeqCst));
     tick(&app).await?;
-    let j = store.rec_job(scope, Kind::Weekly).await?;
+    let mut j = store.rec_job(scope.clone(), Kind::Weekly).await?;
     assert_eq!(j.generation, generation);
     assert_eq!(j.playlist.tracks[1].acquisition, "Available");
     assert_eq!(j.remote.as_deref(), Some("managed"));
@@ -380,6 +422,41 @@ async fn worker_requires_navidrome_and_resumes_when_available() -> Result<()> {
         &["original", "installed"]
     );
     assert!(app.direct.activity().is_empty());
+
+    // A stale manual request must not put an already installed track back
+    // into the download queue while we wait for the server to index it.
+    j.playlist.tracks.push(Song {
+        title: "Never indexed".into(),
+        artist: "Band".into(),
+        acquisition: AWAITING_SCAN.into(),
+        ..Default::default()
+    });
+    store.rec_update(scope.clone(), Kind::Weekly, j).await?;
+    store.rec_acquire(scope.clone(), generation, 2).await?;
+    for attempt in 1..=3 {
+        searches.store(0, Ordering::SeqCst);
+        tick(&app).await?;
+        assert!(searches.load(Ordering::SeqCst) > 0);
+        searches.store(0, Ordering::SeqCst);
+        for _ in 0..3 {
+            tick(&app).await?;
+        }
+        assert_eq!(searches.load(Ordering::SeqCst), 0);
+        let mut job = store.rec_job(scope.clone(), Kind::Weekly).await?;
+        let missing = &mut job.playlist.tracks[2];
+        if attempt < 3 {
+            assert_eq!(missing.acquisition, AWAITING_SCAN);
+            missing.scan_retry.as_mut().unwrap().retry_at = 0;
+            store.rec_update(scope.clone(), Kind::Weekly, job).await?;
+        } else {
+            assert_eq!(missing.acquisition, SCAN_MISSED);
+        }
+    }
+    store.rec_acquire(scope.clone(), generation, 2).await?;
+    assert_eq!(
+        store.rec_job(scope, Kind::Weekly).await?.playlist.tracks[2].acquisition,
+        "Requested"
+    );
     server.abort();
     Ok(())
 }

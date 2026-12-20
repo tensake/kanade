@@ -92,14 +92,22 @@ async fn navidrome_library(
         })
 }
 
-async fn profile(app: &App, scope: &str, config: &Config, tracks: Vec<Song>) -> Result<Pool> {
-    let mut pool = Pool::default();
-    let mut observed = Vec::new();
-    for song in tracks {
-        if song.last > 0 {
-            observed.push((song.last, song.clone()));
-        }
-        pool.insert(song);
+async fn profile(
+    app: &App,
+    scope: &str,
+    config: &Config,
+    pool: Pool,
+    observed: Vec<(i64, Song)>,
+) -> Result<Pool> {
+    if config.listenbrainz
+        && !config.username.is_empty()
+        && app
+            .providers
+            .sync_history(scope, &config.username)
+            .await
+            .is_err()
+    {
+        eprintln!("ListenBrainz history unavailable; using previously imported listens");
     }
     app.store
         .rec_append(scope.into(), "navidrome".into(), observed)
@@ -261,6 +269,36 @@ async fn generate_one(
 const NO_VERIFIED_RECORDING: &str = "No verified recording found";
 const YOUTUBE_SEARCH_FAILED: &str = "YouTube Music search failed";
 const YOUTUBE_RECORDING_FAILED: &str = "Matched recording could not be opened";
+pub(crate) const SCAN_REQUESTED: &str = "Scan requested";
+pub(crate) const AWAITING_SCAN: &str = "Awaiting library scan";
+const SCAN_MISSED: &str = "Not found in Navidrome after scan";
+
+// A scan may finish asynchronously, or Navidrome may never expose this file.
+// Persist the schedule with the playlist so restarts don't reset the retry budget.
+fn scan_missed(song: &mut Song, at: i64) {
+    let misses = song.scan_retry.as_ref().map_or(0, |retry| retry.misses);
+    if let Some(delay) = [120, 600].get(usize::from(misses)) {
+        song.scan_retry = Some(ScanRetry {
+            misses: misses + 1,
+            retry_at: at + delay,
+        });
+    } else {
+        song.scan_retry = None;
+        song.acquisition = SCAN_MISSED.into();
+    }
+}
+
+fn needs_check(song: &Song, at: i64) -> bool {
+    song.job.is_some()
+        || match song.acquisition.as_str() {
+            AWAITING_SCAN => song
+                .scan_retry
+                .as_ref()
+                .is_none_or(|retry| retry.retry_at <= at),
+            "Pending" | "Requested" | SCAN_REQUESTED => true,
+            _ => false,
+        }
+}
 
 enum TrialFailure {
     NoMatch,
@@ -295,6 +333,7 @@ pub(crate) fn terminal_match_status(status: &str) -> bool {
             | NO_VERIFIED_RECORDING
             | YOUTUBE_SEARCH_FAILED
             | YOUTUBE_RECORDING_FAILED
+            | SCAN_MISSED
     )
 }
 
@@ -438,6 +477,8 @@ async fn reconcile(
         std::collections::HashMap::new()
     };
     let mut changed = false;
+    let check_all = !j.synced;
+    let at = now();
     let mut scan = false;
     for s in &mut j.playlist.tracks {
         if config.artist_blacklisted(&s.artist) {
@@ -450,21 +491,36 @@ async fn reconcile(
             }
             continue;
         }
+        if !check_all && !needs_check(s, at) {
+            continue;
+        }
         if s.matched_audio.is_empty()
             && let Some(audio) = trials.get(&s.video)
         {
             s.matched_audio.clone_from(audio);
             changed = true;
         }
-        let existing = (!s.matched_audio.is_empty())
+        let mut existing = (!s.matched_audio.is_empty())
             .then(|| {
                 base.songs
                     .iter()
                     .position(|song| song.local == s.matched_audio)
             })
             .flatten()
-            .or_else(|| base.find(s).filter(|&i| base.songs[i].owned()))
-            .or_else(|| matching::library_match(s, &base.songs));
+            .or_else(|| base.find(s).filter(|&i| base.songs[i].owned()));
+        // Navidrome can report a virtual path. Use the file's actual tags, which
+        // can differ from the provider's credits, only for a unique recording.
+        if existing.is_none()
+            && !s.matched_audio.is_empty()
+            && let Ok(inventory) = app.usage.snapshot().await
+            && let Some(file) = inventory
+                .songs
+                .iter()
+                .find(|file| file.url == s.matched_audio)
+        {
+            existing = matching::file_match(&local(file), &base.songs);
+        }
+        let existing = existing.or_else(|| matching::library_match(s, &base.songs));
         if let Some(i) = existing {
             let hit = &base.songs[i];
             if s.remote != hit.remote || s.local != hit.local {
@@ -496,12 +552,17 @@ async fn reconcile(
                 && (a.is_none() || !s.remote.is_empty())
             {
                 s.acquisition = "Available".into();
+                s.scan_retry = None;
                 s.job = None;
                 s.job_track = None;
                 changed = true;
             }
         }
-        scan |= s.acquisition == "Scan requested";
+        if s.acquisition == AWAITING_SCAN && needs_check(s, at) {
+            scan_missed(s, at);
+            changed = true;
+        }
+        scan |= s.acquisition == SCAN_REQUESTED;
         if !k.external() {
             continue;
         }
@@ -519,9 +580,9 @@ async fn reconcile(
                     scan = true;
                     s.job = None;
                     s.acquisition = if a.is_some() {
-                        "Scan requested"
+                        SCAN_REQUESTED
                     } else {
-                        "Awaiting library scan"
+                        AWAITING_SCAN
                     }
                     .into();
                 }
@@ -578,7 +639,7 @@ async fn reconcile(
                                 tracks.push(track);
                             } else {
                                 scan = true;
-                                s.acquisition = "Scan requested".into();
+                                s.acquisition = SCAN_REQUESTED.into();
                             }
                         }
                         Err(error) => {
@@ -620,8 +681,9 @@ async fn reconcile(
                 eprintln!("Awaiting Navidrome's next library scan: {error}");
             }
             for s in &mut j.playlist.tracks {
-                if s.acquisition == "Scan requested" {
-                    s.acquisition = "Awaiting library scan".into();
+                if s.acquisition == SCAN_REQUESTED {
+                    s.acquisition = AWAITING_SCAN.into();
+                    s.scan_retry = None;
                 }
             }
             app.store.rec_update(scope.into(), k, j).await?;
@@ -661,19 +723,17 @@ async fn tick(app: &App) -> Result<()> {
     let scope = owner(a);
     let c = app.store.rec_config(scope.clone()).await?;
     let mut base = None;
+    let mut observed = None;
     for k in KINDS {
         let enabled = !c.disabled.contains(k.key());
         let claim = app.store.rec_claim(scope.clone(), k, enabled).await?;
         let job = app.store.rec_job(scope.clone(), k).await?;
+        let at = now();
         let pending = job.generation > 0
             && ((!job.synced && a.is_some())
                 || job.playlist.tracks.iter().any(|s| {
                     (s.acquisition != "Artist blocked" && c.artist_blacklisted(&s.artist))
-                        || s.job.is_some()
-                        || matches!(
-                            s.acquisition.as_str(),
-                            "Pending" | "Requested" | "Scan requested" | "Awaiting library scan"
-                        )
+                        || needs_check(s, at)
                 }));
         if !claim && !pending {
             continue;
@@ -681,20 +741,16 @@ async fn tick(app: &App) -> Result<()> {
         if base.is_none() {
             base = Some(match navidrome_library(app, a).await {
                 Ok(tracks) => {
-                    if claim
-                        && c.listenbrainz
-                        && !c.username.is_empty()
-                        && app
-                            .providers
-                            .sync_history(&scope, &c.username)
-                            .await
-                            .is_err()
-                    {
-                        eprintln!(
-                            "ListenBrainz history unavailable; using previously imported listens"
-                        );
+                    let mut pool = Pool::default();
+                    let mut listens = Vec::new();
+                    for song in tracks {
+                        if song.last > 0 {
+                            listens.push((song.last, song.clone()));
+                        }
+                        pool.insert(song);
                     }
-                    Ok(profile(app, &scope, &c, tracks).await?)
+                    observed = Some(listens);
+                    Ok(pool)
                 }
                 Err(message) => Err(message),
             });
@@ -708,6 +764,11 @@ async fn tick(app: &App) -> Result<()> {
                 continue;
             }
         };
+        // Playlist sync only needs the catalog. Import and replay listening
+        // history once, on the first actual generation in this tick.
+        if claim && let Some(listens) = observed.take() {
+            *base = profile(app, &scope, &c, std::mem::take(base), listens).await?;
+        }
         if claim
             && let Err(e) = async {
                 let previous = app.store.rec_job(scope.clone(), k).await?;

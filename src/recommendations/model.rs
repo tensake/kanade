@@ -121,6 +121,12 @@ impl Config {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScanRetry {
+    pub misses: u8,
+    pub retry_at: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Song {
@@ -164,6 +170,8 @@ pub struct Song {
     pub job: Option<u64>,
     pub job_track: Option<usize>,
     pub matched_audio: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_retry: Option<ScanRetry>,
 }
 pub fn norm(s: &str) -> String {
     s.split_whitespace()
